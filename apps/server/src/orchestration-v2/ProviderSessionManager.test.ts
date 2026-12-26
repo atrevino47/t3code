@@ -3717,3 +3717,82 @@ it.effect("ProviderSessionManagerV2 sends the feedback mode with every turn it s
     );
   }),
 );
+
+it.effect.each(["disconnect", "runtime_error"] as const)(
+  "keeps voice sessions busy and closes the stream on %s",
+  (end) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const started = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const allocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("voice-idle-test");
+        const providerSessionId = yield* allocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator: allocator,
+          threadId,
+          providerSessionId,
+          now,
+        });
+        yield* sink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator: allocator, threadId, now }),
+            {
+              id: yield* allocator.allocate.event({ threadId }),
+              type: "provider-thread.updated",
+              threadId,
+              driver: CODEX_DRIVER,
+              occurredAt: now,
+              payload: providerThread,
+            },
+          ],
+        });
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        if (end === "disconnect") {
+          yield* runtime.resumeThread({ providerThread, threadId, modelSelection, runtimePolicy });
+        }
+        const voice = yield* manager
+          .startVoiceSession({ threadId, offerSdp: "offer" })
+          .pipe(Stream.runDrain, Effect.forkChild);
+        yield* Deferred.await(started);
+        assert.equal((yield* Ref.get(state)).resumeCount, 1);
+        yield* TestClock.adjust("2 seconds");
+        assert.isTrue(Option.isSome(yield* manager.get(providerSessionId)));
+        assert.equal((yield* Ref.get(state)).closeCount, 0);
+        if (end === "disconnect") {
+          yield* Fiber.interrupt(voice);
+          yield* TestClock.adjust("2 seconds");
+        } else {
+          yield* manager.release({ providerSessionId, reason: "runtime_error" });
+          yield* Fiber.join(voice);
+        }
+        assert.isTrue(Option.isNone(yield* manager.get(providerSessionId)));
+        assert.equal((yield* Ref.get(state)).closeCount, 1);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1000,
+            runtime: {
+              startVoiceSession: () =>
+                Stream.fromEffect(Deferred.succeed(started, undefined)).pipe(
+                  Stream.drain,
+                  Stream.concat(Stream.never),
+                ),
+            },
+          }),
+        ),
+      );
+    }),
+);

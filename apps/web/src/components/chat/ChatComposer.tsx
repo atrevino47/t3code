@@ -220,6 +220,9 @@ import {
 } from "./ComposerSpeechButton";
 import type { AssistantCitationSourceAnchor } from "~/lib/assistantTextSelection";
 import { shortcutLabelForCommand, type ShortcutMatchContext } from "../../keybindings";
+import { resolveVoiceAvailability } from "../../voice/voiceAvailability";
+import { toggleThreadVoice, useVoicePhaseFor } from "../../voice/voiceMode";
+import { ComposerVoiceButton, VoiceModeStrip } from "./VoiceModeStrip";
 import {
   type TerminalContextDraft,
   type TerminalContextSelection,
@@ -332,7 +335,7 @@ import { useManagedPolicy } from "../../state/managedPolicy";
 import { hasProviderSetup } from "./ProviderStatusBanner";
 import { type AppModelOption, getAppModelOptionsForInstance } from "../../modelSelection";
 import type { UnifiedSettings } from "@t3tools/contracts/settings";
-import { isVideoAttachment, type SessionPhase, type Thread } from "../../types";
+import { isVideoAttachment, type SessionPhase, type Thread, type ThreadShell } from "../../types";
 import {
   type ComposerPromptHistory,
   type ComposerPromptHistoryPosition,
@@ -477,6 +480,7 @@ export interface ChatComposerHandle {
   openControl: (command: KeybindingCommand) => void;
   isModelPickerOpen: () => boolean;
   isVoiceInputActive: () => boolean;
+  toggleVoice: (() => void) | null;
   /** Stops the running turn through the visible Stop button; false when none is mounted. */
   requestStop: () => boolean;
   isCaretAtStart: () => boolean;
@@ -540,6 +544,7 @@ export interface ChatComposerProps {
   activeThread: Thread | undefined;
   activeThreadRuns: ReadonlyArray<OrchestrationV2Run>;
   readPromptHistory: () => ComposerPromptHistory;
+  activeThreadShell: ThreadShell | null;
   forceExpandedOnMobile: boolean;
   projectSelectionRequired: boolean;
 
@@ -1387,6 +1392,21 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         (multipleModelSelections === null ? providerSendBlockReason : null)));
   const isSendDisabled = sendDisabledReason !== null;
   const selectedProviderStatus = selectedProviderEntry?.snapshot ?? null;
+  // Voice follows the provider that owns the thread; a draft without a thread
+  // shell follows the composer's selection and waits for its first message.
+  const voiceThread = activeThread ?? props.activeThreadShell ?? null;
+  const voiceProviderInstanceId = voiceThread?.providerInstanceId ?? selectedInstanceId;
+  const voiceAvailability = resolveVoiceAvailability({
+    provider: providerStatuses.find((provider) => provider.instanceId === voiceProviderInstanceId),
+    hasMessages: voiceThread?.latestUserMessageAt != null,
+    hasSession: voiceThread?.activeProviderThreadId != null,
+    canOperateThread,
+  });
+  const voicePhase = useVoicePhaseFor(routeThreadRef);
+  const voiceEngaged = voicePhase !== "idle";
+  // A conversation stays stoppable here even if its provider stopped offering voice.
+  const voiceSupported = voiceAvailability.kind !== "unsupported" || voiceEngaged;
+  const toggleVoice = useStableCallback(() => toggleThreadVoice(routeThreadRef, voiceAvailability));
   const selectedProviderSkills = selectedProviderStatus
     ? resolveProviderSkillsForCwd(selectedProviderStatus, gitCwd)
     : NO_PROVIDER_SKILLS;
@@ -1603,6 +1623,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     freshSessionAvailable: props.onFreshSession !== undefined,
     compactSlashCommandAvailable,
     slashCommandAtPromptStart,
+    voiceSlashCommand: voiceSupported ? (voiceEngaged ? "stop" : "start") : null,
     selectedProvider,
     selectedProviderSkills:
       composerTrigger &&
@@ -2779,6 +2800,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         );
         if (applied) setComposerHighlightedItemId(null);
         return;
+      }
+      if (item.command === "voice") {
+        const applied = applyPromptReplacement(trigger.rangeStart, trigger.rangeEnd, "", {
+          expectedText: snapshot.value.slice(trigger.rangeStart, trigger.rangeEnd),
+        });
+        if (applied) {
+          setComposerHighlightedItemId(null);
+          toggleVoice();
+        }
       }
       return;
     }
@@ -4788,6 +4818,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       compactContext: compactThreadContextStable,
       isModelPickerOpen: () => isComposerModelPickerOpen,
       isVoiceInputActive: () => voiceInputActive,
+      toggleVoice: voiceSupported ? toggleVoice : null,
       requestStop: () => {
         const stop = (isComposerCollapsedMobile ? collapsedStopRef : footerStopRef).current;
         stop?.requestStop();
@@ -4963,6 +4994,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       projectSelectionRequired,
       speechInput.freezesEditor,
       voiceInputActive,
+      toggleVoice,
+      voiceSupported,
       applyPromptReplacementStable,
       isComposerModelPickerOpen,
       openModelPickerStable,
@@ -5135,6 +5168,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         <ComposerBanner.Column>
           <ComposerBannerStack items={shelfItems} />
           <ReadAloudBar />
+          {voiceEngaged ? (
+            <ComposerBanner.Attachment>
+              <VoiceModeStrip target={routeThreadRef} />
+            </ComposerBanner.Attachment>
+          ) : null}
           {showComposerTopDrawer ? (
             <ComposerBanner.Attachment>
               <ComposerBanner.Root data-chat-composer-top-drawer="true" variant="info">
@@ -5554,6 +5592,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   >
                     {composerControls}
                   </div>
+                  {voiceSupported ? (
+                    <ComposerVoiceButton
+                      engaged={voiceEngaged}
+                      disabledReason={
+                        voiceAvailability.kind === "unavailable" && !voiceEngaged
+                          ? voiceAvailability.reason
+                          : null
+                      }
+                      onToggle={toggleVoice}
+                    />
+                  ) : null}
                   <ComposerFooterPrimaryActions
                     // Stop state belongs to one thread; the composer stays mounted across threads.
                     key={`${environmentId}:${activeThreadId ?? "new"}`}

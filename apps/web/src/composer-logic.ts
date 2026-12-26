@@ -34,7 +34,8 @@ export type ComposerSlashCommand =
   | "btw"
   | "clear"
   | "fork"
-  | "wrapped";
+  | "wrapped"
+  | "voice";
 export type ComposerSubmissionIntent = "foreground" | "background" | "next" | "alternate";
 
 /** Past a space, an `@` search that no name fits may be prose, so it shows no menu and owns no keys. */
@@ -288,6 +289,10 @@ export function composerStateAtPromptEnd(
     cursor,
     trigger: literalText ? null : detectComposerTrigger(text, text.length),
   };
+}
+
+export function parseStandaloneComposerSlashCommand(text: string): "voice" | null {
+  return /^\/voice\s*$/i.test(text.trim()) ? "voice" : null;
 }
 
 /**

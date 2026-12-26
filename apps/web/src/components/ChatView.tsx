@@ -228,6 +228,7 @@ import { type LegendListRef } from "@legendapp/list/react";
 import { useThreadChatGitStatus, useWorkspaceVisit } from "../hooks/useWorkspaceRevision";
 import { DEFAULT_INTERACTION_MODE, type ChatMessage } from "../types";
 import { isCommandPaletteOpen } from "../commandPaletteBus";
+import { voiceMode } from "../voice/voiceMode";
 import { useTheme } from "../hooks/useTheme";
 import { copyActiveReference } from "../lib/copyThreadReference";
 import { subscribeSnapShotComposerFocus } from "../lib/desktopSnapShot";
@@ -3413,6 +3414,16 @@ export default function ChatView(props: ChatViewProps) {
       "thread.copyReference": ({ event }) => {
         if (!event.repeat) copyActiveThreadReference();
       },
+      "voice.toggle": ({ event }) => {
+        const toggle = composerRef.current?.toggleVoice;
+        if (!toggle || event.isComposing || event.keyCode === 229) return false;
+        if (!event.repeat) toggle();
+      },
+      "voice.toggleMute": ({ event }) => {
+        if (event.isComposing || event.keyCode === 229 || voiceMode.getState().phase === "idle")
+          return false;
+        if (!event.repeat) voiceMode.toggleMuted();
+      },
       "thread.previousTurn": ({ event }) =>
         !event.isComposing &&
         event.keyCode !== 229 &&
@@ -4555,6 +4566,7 @@ export default function ChatView(props: ChatViewProps) {
                                 activeThread={activeThread}
                                 activeThreadRuns={serverProjection?.runs ?? EMPTY_RUNS}
                                 readPromptHistory={readPromptHistoryStable}
+                                activeThreadShell={activeThreadShell}
                                 forceExpandedOnMobile={
                                   forceExpandedMobileComposer && isDraftHeroState
                                 }

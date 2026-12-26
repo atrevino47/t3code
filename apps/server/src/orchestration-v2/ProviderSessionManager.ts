@@ -25,6 +25,10 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
+import {
+  ProviderVoiceSessionError,
+  type ProviderVoiceSessionEvent,
+} from "@t3tools/contracts/provider";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerSettings as ServerSettingsValue } from "@t3tools/contracts/settings";
 import type { ThreadPullRequestWatch } from "@t3tools/contracts/threadPullRequest";
@@ -288,6 +292,10 @@ export const ProviderSessionManagerV2Error = Schema.Union([
 export type ProviderSessionManagerV2Error = typeof ProviderSessionManagerV2Error.Type;
 
 export interface ProviderSessionManagerV2Shape {
+  readonly startVoiceSession: (input: {
+    readonly threadId: ThreadId;
+    readonly offerSdp: string;
+  }) => Stream.Stream<ProviderVoiceSessionEvent, ProviderVoiceSessionError>;
   readonly shutdown: Effect.Effect<void>;
   readonly open: (input: {
     readonly threadId: ThreadId;
@@ -413,6 +421,7 @@ interface LiveSessionEntry {
   readonly readyCompactions: Ref.Ref<ReadonlySet<string>>;
   readonly requestEventPermit: Semaphore.Semaphore;
   readonly scope: Scope.Closeable;
+  readonly sessionClosed: Deferred.Deferred<void>;
   /** Increases with every open, so a late release can tell a replacement took its session id. */
   readonly openGeneration: number;
   readonly requestIdleRelease: Deferred.Deferred<void> | undefined;
@@ -3768,7 +3777,6 @@ export const layerWithOptions = (
 
       const startEventPump = (
         entry: LiveSessionEntry,
-        sessionClosed: Deferred.Deferred<void>,
         initialPersisted: OrchestrationV2ProviderSession,
       ) => {
         let stoppedByProvider = false;
@@ -3777,7 +3785,7 @@ export const layerWithOptions = (
         const sessionUpdates = makeSessionUpdatePersister(entry, initialPersisted);
         return entry.runtime.events.pipe(
           // Several adapters never end their event stream, and a parked pump retains the whole session.
-          Stream.interruptWhen(Deferred.await(sessionClosed)),
+          Stream.interruptWhen(Deferred.await(entry.sessionClosed)),
           Stream.runForEach((nativeEvent) => {
             if (shutdownSignal.received) return Effect.void;
             // Live output bypasses persistence and subscribers so floods cannot delay domain events.
@@ -3983,13 +3991,12 @@ export const layerWithOptions = (
       const releaseWhenRetired = Effect.fn("ProviderSessionManager.releaseWhenRetired")(function* (
         entry: LiveSessionEntry,
         retired: Effect.Effect<void>,
-        sessionClosed: Deferred.Deferred<void>,
       ) {
         const providerSessionId = entry.runtime.providerSessionId;
         const key = sessionKey(providerSessionId);
         yield* Effect.raceFirst(
           retired.pipe(Effect.as(true)),
-          Deferred.await(sessionClosed).pipe(Effect.as(false)),
+          Deferred.await(entry.sessionClosed).pipe(Effect.as(false)),
         ).pipe(
           Effect.flatMap((isRetired) =>
             !isRetired || shutdownSignal.received
@@ -4035,6 +4042,7 @@ export const layerWithOptions = (
         ),
       );
 
+      let nextVoiceOrdinal = -1;
       const checkDriver = (
         input: {
           readonly providerSessionId: ProviderSessionId;
@@ -4067,6 +4075,88 @@ export const layerWithOptions = (
         );
 
       return ProviderSessionManagerV2.of({
+        startVoiceSession: (input) =>
+          Stream.unwrap(
+            Effect.gen(function* () {
+              const projection = yield* projectionStore.getThreadRecords(input.threadId, [
+                "providerThreads",
+              ]);
+              const providerThread = projection.providerThreads.find(
+                (thread) => thread.id === projection.thread.activeProviderThreadId,
+              );
+              const entry = providerThread?.providerSessionId
+                ? (yield* Ref.get(sessions)).get(sessionKey(providerThread.providerSessionId))
+                : undefined;
+              const runtime = entry?.exposedRuntime;
+              if (!providerThread || !entry || !runtime)
+                return yield* new ProviderVoiceSessionError({
+                  threadId: input.threadId,
+                  detail: "The provider session is no longer running. Send a message first.",
+                });
+              if (!runtime.startVoiceSession)
+                return yield* new ProviderVoiceSessionError({
+                  threadId: input.threadId,
+                  detail: `Provider '${runtime.driver}' does not support voice conversations.`,
+                });
+              const providerSessionId = runtime.providerSessionId;
+              const voiceOrdinal = nextVoiceOrdinal--;
+              yield* holdThreadLoaded({
+                providerSessionId,
+                threadId: input.threadId,
+                providerThread,
+              });
+              yield* Effect.acquireRelease(
+                markBusy(
+                  providerSessionId,
+                  busyTurnKey(providerThread.id, voiceOrdinal),
+                  entry.runtime,
+                ).pipe(
+                  Effect.flatMap((marked) =>
+                    marked
+                      ? Effect.void
+                      : Effect.fail(
+                          new ProviderVoiceSessionError({
+                            threadId: input.threadId,
+                            detail:
+                              "The provider session was released while voice started. Send a message first.",
+                          }),
+                        ),
+                  ),
+                ),
+                () =>
+                  markIdle(providerSessionId, providerThread.id, voiceOrdinal, entry.runtime).pipe(
+                    Effect.ignore,
+                  ),
+              );
+              // Resuming without a policy could replace the configuration of a running turn.
+              const loaded = (yield* Ref.get(sessions))
+                .get(sessionKey(providerSessionId))
+                ?.loadedProviderThreadKeyByThread.get(input.threadId);
+              const loadedThread =
+                loaded !== undefined && isLoadKeyFor(loaded, providerThread)
+                  ? providerThread
+                  : yield* runtime.resumeThread({ providerThread, threadId: input.threadId });
+              return runtime
+                .startVoiceSession({
+                  providerThread: loadedThread,
+                  offerSdp: input.offerSdp,
+                })
+                .pipe(Stream.interruptWhen(Deferred.await(entry.sessionClosed)));
+            }),
+          ).pipe(
+            Stream.mapError((cause) =>
+              cause._tag === "ProviderVoiceSessionError"
+                ? cause
+                : new ProviderVoiceSessionError({
+                    threadId: input.threadId,
+                    detail:
+                      cause._tag === "ProviderAdapterProtocolError"
+                        ? cause.detail
+                        : "The voice conversation could not continue.",
+                    cause,
+                  }),
+            ),
+          ),
         shutdown,
         checkCompatible: Effect.fn("ProviderSessionManagerV2.checkCompatible")(function* (input) {
           const live = (yield* Ref.get(sessions)).get(sessionKey(input.providerSessionId));
@@ -4318,6 +4408,7 @@ export const layerWithOptions = (
                 readyCompactions,
                 requestEventPermit: yield* Semaphore.make(1),
                 scope: sessionScope,
+                sessionClosed,
                 openGeneration: yield* Ref.updateAndGet(openGenerations, (last) => last + 1),
                 requestIdleRelease,
                 superseded,
@@ -4380,9 +4471,9 @@ export const layerWithOptions = (
                   ).pipe(logReleaseFailure(input.providerSessionId)),
                 ),
               );
-              yield* startEventPump(entry, sessionClosed, attachedSession);
+              yield* startEventPump(entry, attachedSession);
               if (adapter.retired !== undefined) {
-                yield* releaseWhenRetired(entry, adapter.retired, sessionClosed);
+                yield* releaseWhenRetired(entry, adapter.retired);
               }
               yield* scheduleIdleRelease(input.providerSessionId);
               if (runtime.releaseOnNetworkChange)

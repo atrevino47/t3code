@@ -183,9 +183,10 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
   const fibers = yield* FiberSet.make();
   const recordedRequests: Array<RecordedCodexRequest> = [];
   const recordedNotifications: Array<RecordedCodexRequest> = [];
+  // Like the real client, every handler registered for a method receives its notifications.
   const notificationHandlers = new Map<
     string,
-    (params: unknown) => Effect.Effect<void, CodexError.CodexAppServerError>
+    Array<(params: unknown) => Effect.Effect<void, CodexError.CodexAppServerError>>
   >();
   const requestHandlers = new Map<
     string,
@@ -208,9 +209,9 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
       method: string,
       params: unknown,
     ) {
-      const handler = notificationHandlers.get(method);
-      if (handler !== undefined) {
-        return yield* handler(params);
+      const handlers = notificationHandlers.get(method);
+      if (handlers !== undefined) {
+        return yield* Effect.forEach(handlers, (handler) => handler(params), { discard: true });
       }
       if (unknownNotificationHandler !== undefined) {
         return yield* unknownNotificationHandler(method, params);
@@ -403,6 +404,13 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
           platformFamily: "unix",
           platformOs: "linux",
         });
+      case "account/rateLimits/read":
+        return Effect.succeed({ ordinaryUsageAllowed: true, rateLimits: {} });
+      case "account/read":
+        return Effect.succeed({
+          account: { type: "chatgpt", planType: "pro", email: "test@example.com" },
+          requiresOpenaiAuth: true,
+        });
       case "config/read":
         return Effect.succeed({ config: {}, origins: {} });
       case "thread/start": {
@@ -435,6 +443,12 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
           sandbox: { type: "workspaceWrite" },
         });
       }
+      case "thread/realtime/stop":
+        return controller
+          .emitNotification("thread/realtime/closed", {
+            threadId: stringField(params, "threadId", "fake-codex-thread-1"),
+          })
+          .pipe(Effect.as({}));
       case "turn/start": {
         return Effect.gen(function* () {
           const decoded = yield* decodeCodexTurnStartParams(params).pipe(
@@ -521,6 +535,7 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
       case "thread/read":
         return Effect.succeed({
           thread: {
+            modelProvider: "openai",
             id: stringField(params, "threadId", "fake-codex-thread-1"),
             preview: "",
             cwd: process.cwd(),
@@ -625,10 +640,10 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
       }),
     handleServerNotification: (method, handler) =>
       Effect.sync(() => {
-        notificationHandlers.set(
-          method,
+        notificationHandlers.set(method, [
+          ...(notificationHandlers.get(method) ?? []),
           handler as (params: unknown) => Effect.Effect<void, CodexError.CodexAppServerError>,
-        );
+        ]);
       }),
     handleUnknownServerRequest: (handler) =>
       Effect.sync(() => {

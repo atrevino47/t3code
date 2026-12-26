@@ -60,3 +60,29 @@ T3 Code can also run its own Codex runtime on a ChatGPT account connection. Open
 ## OpenAI Chrome extension
 
 Using your signed-in Chrome profile via [OpenAI's Chrome extension](https://learn.chatgpt.com/docs/chrome-extension) requires a browser connection for the Codex thread. For remote environments, forward the remote page's port or use a reachable URL—T3 Code's built-in preview browser uses its own separate session.
+
+## Voice conversations
+
+Use **Use existing CLI** in the Codex provider settings and sign in to Codex with
+a ChatGPT subscription. Send one message to start a thread. When the waveform
+button appears in the composer, tap it and allow microphone access. On web and
+desktop you can also press **F8**, send `/voice`, or use the command palette.
+
+Speak naturally to GPT-Live. You can keep talking while Codex works, steer the
+task, and hear short final answers. The voice strip shows when the call is
+listening or speaking. Mute pauses the microphone. Stop ends the call. To
+cancel coding work already in progress, use the thread's interrupt control.
+ChatGPT manages the voice selection.
+
+Live voice uses the included ChatGPT allowance. T3 checks for available usage
+before connecting, stops the call when Codex reports a limit, and never switches
+to an API key. If the allowance cannot be verified, you can still chat by
+text. [OpenAI can use existing credits](https://help.openai.com/en/articles/12642688-chatgpt-rate-card-for-plus-pro-and-business)
+when a limit is reached during a call. T3 cannot impose a spending cap on the
+account. The managed token-sharing connection and custom endpoints do not
+support live voice.
+
+Browser microphone access requires HTTPS or localhost. The React Native app
+requires a build that includes WebRTC. Leaving the thread or backgrounding
+the app ends the call. Audio goes directly to OpenAI. T3 discards live
+captions and keeps coding requests and replies in the thread.

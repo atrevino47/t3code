@@ -67,8 +67,8 @@ function Launcher(props: { keys: string; received: string[] }) {
   );
 }
 
-const stopBindings = DEFAULT_RESOLVED_KEYBINDINGS.filter(
-  (binding) => binding.command === "thread.stop",
+const threadBindings = DEFAULT_RESOLVED_KEYBINDINGS.filter(
+  (binding) => binding.command === "thread.stop" || binding.command === "voice.toggle",
 );
 
 // The chat's shortcut listener registers when the chat mounts, so a launcher that opens
@@ -91,7 +91,7 @@ function Chat(props: {
   useChatShortcuts({
     enabled: !props.disabled,
     keybindings: [
-      ...stopBindings,
+      ...threadBindings,
       ctrl("f", "chat.find"),
       ctrl("m", "modelPicker.toggle", true),
       ctrl("x", "thread.stop", true),
@@ -136,6 +136,7 @@ function Chat(props: {
       "chat.find": () => void props.finds?.push("main"),
       "thread.copyReference": () => void props.copied?.push("main"),
       "thread.stop": () => void props.stops?.push("main"),
+      "voice.toggle": () => void props.toggles?.push("main voice"),
       "thread.steerQueuedMessage": () => void props.queued?.push("main steer"),
       "thread.editQueuedMessage": () => void props.queued?.push("main edit"),
     },
@@ -199,7 +200,7 @@ it("reads no context for a key bound only to commands it does not run", async ()
 });
 
 const sideChatKeybindings: ResolvedKeybindingsConfig = [
-  ...stopBindings,
+  ...threadBindings,
   ctrl("m", "modelPicker.toggle", true),
   ctrl("x", "thread.stop", true),
   ctrl("c", "thread.copyReference", true),
@@ -248,6 +249,7 @@ function SideChat(props: {
     closeThreadFind: () => void props.findCloses?.push("side"),
     commands: {
       "thread.stop": () => void props.stops.push("stop"),
+      "voice.toggle": () => void props.toggles.push("side voice"),
       "thread.copyReference": () => void props.copied?.push("side"),
       "chat.find": () => void props.finds?.push("side"),
       "thread.steerQueuedMessage": () => void props.queued?.push("side steer"),
@@ -296,6 +298,8 @@ it("runs a side chat's composer chords only from its composer, and never thread.
 it("stops its own thread from a thread pop-out window", async () => {
   const popoutStops: string[] = [];
   const mainStops: string[] = [];
+  const popoutVoice: string[] = [];
+  const mainVoice: string[] = [];
   function PopOut() {
     const [frame, setFrame] = useState<HTMLIFrameElement | null>(null);
     const view = frame?.contentWindow;
@@ -303,13 +307,13 @@ it("stops its own thread from a thread pop-out window", async () => {
     const composerFormRef = useRef<HTMLFormElement>(null);
     return (
       <>
-        <Chat composerKeys={[]} stops={mainStops} />
+        <Chat composerKeys={[]} stops={mainStops} toggles={mainVoice} />
         <iframe title="Pop-out" sandbox="allow-same-origin" ref={setFrame} />
         {view &&
           createPortal(
             <OwnerWindowContext value={view}>
               <form ref={composerFormRef}>
-                <Chat composerKeys={[]} stops={popoutStops} />
+                <Chat composerKeys={[]} stops={popoutStops} toggles={popoutVoice} />
                 <textarea aria-label="Pop-out composer" />
                 <input aria-label="Pop-out find" />
               </form>
@@ -350,6 +354,9 @@ it("stops its own thread from a thread pop-out window", async () => {
   await userEvent.keyboard("{Escape}");
   expect(popoutStops).toEqual(["main", "main"]);
   expect(mainStops).toEqual([]);
+  await userEvent.keyboard("{F8}");
+  expect(popoutVoice).toEqual(["main voice"]);
+  expect(mainVoice).toEqual([]);
 });
 
 it("steers and edits the side chat's own queue from its pane, not the main chat's", async () => {
@@ -433,22 +440,24 @@ it("runs right panel commands from inside a side chat pane, but not thread comma
   expect(ran).toEqual(["toggle", "close", "toggle"]);
 });
 
-it("runs thread.copyReference for the side chat when focus is inside the side chat pane", async () => {
+it("routes thread and voice shortcuts to the focused chat pane", async () => {
   const copied: string[] = [];
+  const toggles: string[] = [];
   await using screen = await render(
     <>
-      <Chat composerKeys={[]} copied={copied} />
-      <SideChat toggles={[]} stops={[]} copied={copied} />
+      <Chat composerKeys={[]} copied={copied} toggles={toggles} />
+      <SideChat toggles={toggles} stops={[]} copied={copied} />
     </>,
     options,
   );
 
   await userEvent.click(screen.getByLabelText("Side chat timeline"));
-  await userEvent.keyboard("{Control>}{Shift>}C{/Shift}{/Control}");
+  await userEvent.keyboard("{Control>}{Shift>}C{/Shift}{/Control}{F8}");
   await userEvent.click(screen.getByLabelText("Main composer"));
-  await userEvent.keyboard("{Control>}{Shift>}C{/Shift}{/Control}");
+  await userEvent.keyboard("{Control>}{Shift>}C{/Shift}{/Control}{F8}");
 
   expect(copied).toEqual(["side", "main"]);
+  expect(toggles).toEqual(["side voice", "main voice"]);
 });
 
 it("runs bare Escape stop only after inner Escape dismissals decline it", async () => {

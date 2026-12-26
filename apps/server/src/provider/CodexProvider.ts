@@ -53,6 +53,7 @@ import {
   spawnAndCollect,
   type ServerProviderDraft,
 } from "@t3tools/provider-core/server/snapshotProbe";
+import { hasVoiceSubscription } from "./codexVoicePolicy.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
 import {
@@ -165,6 +166,7 @@ export interface CodexAppServerProviderSnapshot {
   readonly endpoint?: string | undefined;
   readonly endpointUnknown?: boolean | undefined;
   readonly nativeUsage?: boolean;
+  readonly supportsVoice?: boolean;
   readonly rateLimits?: CodexRateLimitsProbe;
   readonly version: string | undefined;
   readonly models: ReadonlyArray<ServerProviderModel> | undefined;
@@ -897,6 +899,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
   const cyberAccess = Option.getOrUndefined(decodeCodexCyberAccessConfig(config));
   return {
     account: accountResponse,
+    supportsVoice: hasVoiceSubscription(accountResponse, config),
     endpoint: config ? codexCustomEndpoint(config) : undefined,
     // A config that could not be read cannot rule out a custom endpoint.
     endpointUnknown: config === undefined,
@@ -1400,9 +1403,13 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
           });
 
   return buildServerProvider({
-    presentation: snapshot.supportedRuntimeModes
-      ? { ...CODEX_PRESENTATION, supportedRuntimeModes: snapshot.supportedRuntimeModes }
-      : CODEX_PRESENTATION,
+    presentation: {
+      ...CODEX_PRESENTATION,
+      ...(snapshot.supportedRuntimeModes
+        ? { supportedRuntimeModes: snapshot.supportedRuntimeModes }
+        : {}),
+      ...(snapshot.supportsVoice ? { supportsVoice: true } : {}),
+    },
     enabled: codexSettings.enabled,
     checkedAt,
     models: Function.pipe(
