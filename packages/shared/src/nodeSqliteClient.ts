@@ -1060,6 +1060,7 @@ const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
 
 const make = Effect.fn("makeWithDatabase")(function* (
   options: SqliteClientConfig,
+  onOpen?: (db: NodeSqlite.DatabaseSync) => void,
 ): Effect.fn.Return<Client.SqlClient, SqlError.SqlError, Scope.Scope | Reactivity.Reactivity> {
   yield* checkNodeSqliteCompat();
 
@@ -1089,6 +1090,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
           }),
       }).pipe(Effect.orDie),
     );
+    onOpen?.(db);
     const statementReaderCache = new WeakMap<NodeSqlite.StatementSync, boolean>();
     const hasRows = (statement: NodeSqlite.StatementSync): boolean => {
       const cached = statementReaderCache.get(statement);
@@ -1438,3 +1440,28 @@ export const layer = (
   config: SqliteClientConfig,
 ): Layer.Layer<Client.SqlClient, SqlError.SqlError> =>
   Layer.effect(Client.SqlClient, make(config)).pipe(Layer.provide(Reactivity.layer));
+
+// Node 26 exposes these methods. Older runtimes still build each fixture from scratch.
+interface SnapshotDatabase extends NodeSqlite.DatabaseSync {
+  serialize?: () => Uint8Array;
+  deserialize?: (data: Uint8Array) => void;
+}
+
+export const layerMemoryWithSetup = <E>(setup: Layer.Layer<never, E, Client.SqlClient>) => {
+  let snapshot: Uint8Array | undefined;
+  return Layer.effect(
+    Client.SqlClient,
+    Effect.gen(function* () {
+      let save: (() => Uint8Array) | undefined;
+      const client = yield* make({ filename: ":memory:" }, (db: SnapshotDatabase) => {
+        if (!db.serialize || !db.deserialize) return;
+        if (snapshot) db.deserialize(snapshot);
+        else save = db.serialize.bind(db);
+      });
+      // Run connection-local pragmas on every copy. Snapshot before the caller can write.
+      yield* Layer.build(setup).pipe(Effect.provideService(Client.SqlClient, client));
+      if (save) snapshot = save();
+      return client;
+    }),
+  ).pipe(Layer.provide(Reactivity.layer));
+};
