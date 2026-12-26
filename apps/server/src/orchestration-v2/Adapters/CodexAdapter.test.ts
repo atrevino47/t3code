@@ -69,6 +69,7 @@ import { MCP_APP_OUTPUT_KEY, readMcpAppReference } from "@t3tools/shared/mcpApp"
 import { resolveAttachmentPath, resolveAttachmentPathById } from "../../attachmentStore.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import { isCodexAudio } from "../../provider/CodexAudio.ts";
+import { publishVoiceNotice } from "../../provider/voiceNotices.ts";
 import soundWire from "../../provider/testFixtures/codexSoundWire.json" with { type: "json" };
 import * as ModelManifest from "../../provider/ModelManifest.ts";
 import { resolveProviderCompatibility } from "../../provider/providerCompatibility.ts";
@@ -8449,6 +8450,7 @@ describe("CodexAdapter voice conversations", () => {
         const error = yield* harness.session.startVoiceSession!({
           providerThread: thread.currentProviderThread(),
           offerSdp: OFFER_SDP,
+          startupBrief: "Project Acme",
         }).pipe(Stream.runDrain, Effect.flip);
         assert.equal(error._tag, "ProviderAdapterProtocolError");
         if (error._tag === "ProviderAdapterProtocolError") {
@@ -8460,7 +8462,10 @@ describe("CodexAdapter voice conversations", () => {
           );
         }
         const start = controller.requests().find((r) => r.method === "thread/realtime/start");
-        assert.deepEqual(start?.params, {
+        assert.isDefined(start);
+        const { initialItems, ...startParams } = start.params as { initialItems: unknown };
+        assert.include(JSON.stringify(initialItems), "Project Acme");
+        assert.deepEqual(startParams, {
           threadId: thread.currentProviderThread().nativeThreadRef?.nativeId,
           outputModality: "audio",
           transport: { type: "webrtc", sdp: OFFER_SDP },
@@ -8469,6 +8474,89 @@ describe("CodexAdapter voice conversations", () => {
           includeStartupContext: false,
           model: "gpt-live-1.1-codex",
         });
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "confirms only the same active task by voice and keeps the call available for thread notices",
+    () =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        const speech = yield* Queue.unbounded<string>();
+        const running = yield* Queue.unbounded<string>();
+        const { harness, thread, controller, nativeThreadId } = yield* openCodexHarness({
+          scenario: "codex-voice-interrupt",
+          client: {
+            onRequest: (method, params, _ctrl, fallback) => {
+              if (method === "thread/realtime/start")
+                return Deferred.succeed(started, undefined).pipe(Effect.as({}));
+              if (method === "thread/realtime/appendSpeech")
+                return Queue.offer(speech, (params as { text: string }).text).pipe(Effect.as({}));
+              return fallback();
+            },
+            onTurnStart: ({ turnId }) => Queue.offer(running, turnId).pipe(Effect.asVoid),
+            onTurnInterrupt: ({ threadId, turnId, controller }) =>
+              controller.completeTurn({ threadId, turnId, status: "interrupted" }),
+          },
+        });
+        const fiber = yield* harness.session.startVoiceSession!({
+          providerThread: thread.currentProviderThread(),
+          offerSdp: OFFER_SDP,
+        }).pipe(Stream.runDrain, Effect.forkScoped);
+        yield* Deferred.await(started);
+        const threadId = nativeThreadId();
+        const transcript = (text: string, role = "user", target = threadId) =>
+          controller.emitNotification("thread/realtime/transcript/done", {
+            threadId: target,
+            role,
+            text,
+          });
+        const interrupts = () => controller.requests().filter((r) => r.method === "turn/interrupt");
+        const first = yield* thread.startTurn("first");
+        const firstId = yield* Queue.take(running);
+        yield* transcript("Cancel the current task.");
+        assert.include(yield* Queue.take(speech), "confirm cancellation");
+        yield* controller.completeTurn({ threadId, turnId: firstId });
+        yield* first.awaitTerminal();
+        const second = yield* thread.startTurn("second");
+        const secondId = yield* Queue.take(running);
+        yield* transcript("Confirm cancellation.");
+        yield* transcript("Don't cancel the current task.");
+        yield* transcript("Confirm cancellation.");
+        yield* transcript("Cancel the current task.", "assistant");
+        yield* transcript("Cancel the current task.", "user", "unrelated");
+        yield* transcript("Confirm cancellation.");
+        assert.lengthOf(interrupts(), 0);
+        yield* transcript("Cancel the current task.");
+        assert.include(yield* Queue.take(speech), "confirm cancellation");
+        yield* TestClock.adjust("30 seconds");
+        yield* transcript("Confirm cancellation.");
+        assert.lengthOf(interrupts(), 0);
+        yield* transcript("Cancel the current task.");
+        assert.include(yield* Queue.take(speech), "confirm cancellation");
+        yield* transcript("Confirm cancellation.", "assistant");
+        assert.lengthOf(interrupts(), 0);
+        yield* transcript("Confirm cancellation.");
+        yield* transcript("Confirm cancellation.");
+        assert.equal((yield* second.awaitTerminal()).status, "interrupted");
+        assert.deepEqual(
+          interrupts().map((r) => r.params),
+          [{ threadId, turnId: secondId }],
+        );
+        assert.include(yield* Queue.take(speech), "interrupted");
+        publishVoiceNotice("wrong-thread", "PRIVATE");
+        publishVoiceNotice(harness.defaultThreadId, "Your report is ready.");
+        assert.equal(yield* Queue.take(speech), "Your report is ready.");
+        const spoken = () =>
+          controller
+            .requests()
+            .filter((r) => r.method === "thread/realtime/appendSpeech")
+            .map((r) => r.params);
+        assert.deepInclude(spoken(), { threadId, text: "Your report is ready." });
+        assert.notInclude(JSON.stringify(spoken()), "PRIVATE");
+        yield* Fiber.interrupt(fiber);
+        publishVoiceNotice(harness.defaultThreadId, "PRIVATE");
+        assert.notInclude(JSON.stringify(spoken()), "PRIVATE");
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
@@ -8615,7 +8703,7 @@ describe("CodexAdapter voice conversations", () => {
         });
 
         // The interrupt lost the race for the first turn: Codex finished, so it must not run twice.
-        // Interrupted and failed turns never did the work, so their requests are resubmitted.
+        // Only turns without evidence of execution may be resubmitted.
         const main = yield* openCodexHarness({
           scenario: "codex-voice-handoff-resubmit",
           client: voiceClient((ctrl, threadId) =>
@@ -8624,7 +8712,47 @@ describe("CodexAdapter voice conversations", () => {
                 work: racedWork(ctrl, threadId, "voice-raced", "new"),
               });
               yield* Deferred.await(spoken);
-              yield* voiceTurn(ctrl, threadId, "voice-stopped", "run the tests", "interrupted");
+              yield* voiceTurn(
+                ctrl,
+                threadId,
+                "voice-control",
+                "confirm cancellation",
+                "interrupted",
+              );
+              yield* voiceTurn(ctrl, threadId, "voice-stopped", "run the tests", "interrupted", {
+                work: ctrl.emitItem({
+                  phase: "started",
+                  threadId,
+                  turnId: "voice-stopped",
+                  item: {
+                    type: "userMessage",
+                    id: "voice-steer",
+                    content: [
+                      {
+                        type: "text",
+                        text: delegation("only the server tests"),
+                        text_elements: [],
+                      },
+                    ],
+                  },
+                }),
+              });
+              yield* voiceTurn(
+                ctrl,
+                threadId,
+                "voice-partial",
+                "publish the package",
+                "interrupted",
+                {
+                  work: ctrl.emitCommand({
+                    threadId,
+                    turnId: "voice-partial",
+                    id: "published",
+                    status: "completed",
+                    command: "publish",
+                  }),
+                },
+              );
               yield* voiceTurn(ctrl, threadId, "voice-failed", "open a pull request", "failed");
             }),
           ),
@@ -8633,10 +8761,15 @@ describe("CodexAdapter voice conversations", () => {
           providerThread: main.thread.currentProviderThread(),
           offerSdp: OFFER_SDP,
         }).pipe(Stream.runDrain, Effect.forkScoped);
-        for (let index = 0; index < 3; index += 1) yield* Queue.take(main.continuationSignal);
+        for (let index = 0; index < 4; index += 1) yield* Queue.take(main.continuationSignal);
         assert.deepEqual(
           main.continuationRequests.map((entry) => entry.detail),
-          ["already done", "run the tests", "open a pull request"],
+          [
+            "already done",
+            "run the tests\n\nonly the server tests",
+            "publish the package",
+            "open a pull request",
+          ],
         );
         assert.equal(yield* Deferred.await(spoken), "All green.");
         const completed = main.continuationRequests[0]!;
@@ -8678,8 +8811,15 @@ describe("CodexAdapter voice conversations", () => {
         const resubmitted = main.continuationRequests[1]!;
         assert.equal(resubmitted.origin, "voice");
         assert.equal(resubmitted.delivery, "message_text");
-        assert.equal(resubmitted.detail, "run the tests");
+        assert.equal(resubmitted.detail, "run the tests\n\nonly the server tests");
         assert.equal(resubmitted.providerThreadId, main.thread.currentProviderThread().id);
+        const partial = main.continuationRequests[2]!;
+        assert.equal(partial.delivery, "adapter_buffered");
+        const imported = yield* main.thread.startTurn(partial.detail!, {
+          messageId: partial.messageId!,
+        });
+        assert.equal((yield* imported.awaitTerminal()).status, "interrupted");
+        assert.isFalse(main.controller.requests().some((r) => r.method === "turn/start"));
 
         // A handoff that completes after the call closed is still adopted.
         const closed = yield* openCodexHarness({

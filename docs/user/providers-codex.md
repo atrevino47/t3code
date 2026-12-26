@@ -68,11 +68,49 @@ a ChatGPT subscription. Send one message to start a thread. When the waveform
 button appears in the composer, tap it and allow microphone access. On web and
 desktop you can also press **F8**, send `/voice`, or use the command palette.
 
-Speak naturally to GPT-Live. You can keep talking while Codex works, steer the
-task, and hear short final answers. The voice strip shows when the call is
-listening or speaking. Mute pauses the microphone. Stop ends the call. To
-cancel coding work already in progress, use the thread's interrupt control.
-ChatGPT manages the voice selection.
+GPT-Live starts with a short selection of recent visible messages, the project
+and thread names, and the [shared brief](./project-brief.md) if available.
+A private profile can also include a [GBrain handoff](./project-continuity.md).
+The call can give short progress updates as Codex works. Long answers stay in
+the thread and the call reads an excerpt. You can steer the work by speaking.
+
+- **Mute** pauses your microphone. **Stop** hangs up and leaves coding work running.
+- To interrupt just the work, say **“Cancel the current task”**. After the prompt,
+  say **“Confirm cancellation”** within 20 seconds. These two phrases are
+  currently recognized in English. Confirmation applies only to the same active
+  turn. You can also use the thread's interrupt button.
+- When you switch threads, the call bar shows which thread and computer still
+  receive your speech. Select it to go back. You may hear short
+  [alerts about work that needs you](./proactive-alerts.md).
+
+### Switching devices
+
+To take a call on another device, open the **same thread on the same host**
+there and start voice. The new call replaces the old one. It starts with
+thread context. Live audio and temporary captions do not transfer. To run work
+on another host, see [linked machines](./remote-access.md#link-another-environment).
+
+On mobile, choose **In app only** or **Allow background audio** at the start
+of the call. Background audio keeps the microphone on when you leave the app
+or lock the screen. Android requires notifications for this option and shows
+a hang-up control. The React Native app needs a fresh build with the audio
+service and WebRTC. On the web, the microphone requires HTTPS or localhost.
+
+A dropped media connection gets up to 12 seconds to recover. A failed or
+replaced call needs an explicit restart. Audio goes directly to OpenAI. T3
+discards live captions and keeps requests handed to Codex and its replies.
+
+### Voice settings and usage
+
+ChatGPT manages the speaking voice. A host can optionally set a tone and role
+for a private user-started thread. Set `T3CODE_VOICE_STYLES` in the server's
+environment with your project and provider IDs, then restart the server.
+Remove the entry and restart to clear the preference. Keep these hints short
+and free of private data. A style preference grants no permissions.
+
+```sh
+export T3CODE_VOICE_STYLES='[{"projectId":"project:123","providerInstanceId":"work-codex","style":"Act as my project lead. Speak briefly and flag decisions I need to make."}]'
+```
 
 Live voice uses the included ChatGPT allowance. T3 checks for available usage
 before connecting, stops the call when Codex reports a limit, and never switches
@@ -81,8 +119,3 @@ text. [OpenAI can use existing credits](https://help.openai.com/en/articles/1264
 when a limit is reached during a call. T3 cannot impose a spending cap on the
 account. The managed token-sharing connection and custom endpoints do not
 support live voice.
-
-Browser microphone access requires HTTPS or localhost. The React Native app
-requires a build that includes WebRTC. Leaving the thread or backgrounding
-the app ends the call. Audio goes directly to OpenAI. T3 discards live
-captions and keeps coding requests and replies in the thread.

@@ -1,3 +1,5 @@
+import * as ServerConfig from "../config.ts";
+import * as ProjectBrief from "../project/ProjectBrief.ts";
 import * as NetAddress from "effect/net/NetAddress";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -3723,13 +3725,23 @@ it.effect.each(["disconnect", "runtime_error"] as const)(
   (end) =>
     Effect.gen(function* () {
       const state = yield* Ref.make(emptyState);
-      const started = yield* Deferred.make<void>();
+      const started = yield* Deferred.make<string | undefined>();
       yield* Effect.gen(function* () {
         const sink = yield* EventSink.EventSinkV2;
         const allocator = yield* IdAllocator.IdAllocatorV2;
         const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
         const now = yield* DateTime.now;
         const threadId = ThreadId.make("voice-idle-test");
+        const projectId = ProjectId.make("project-voice-idle");
+        const briefs = yield* ProjectBrief.ProjectBrief;
+        yield* briefs.update(projectId, {
+          expectedRevision: 0,
+          decisions: ["Use the native microphone"],
+        });
+        yield* briefs.update("other-project", {
+          expectedRevision: 0,
+          decisions: ["Unrelated meeting"],
+        });
         const providerSessionId = yield* allocator.allocate.providerSession({
           providerInstanceId: modelSelection.instanceId,
           threadId,
@@ -3742,7 +3754,7 @@ it.effect.each(["disconnect", "runtime_error"] as const)(
         });
         yield* sink.write({
           events: [
-            yield* makeThreadCreatedEvent({ idAllocator: allocator, threadId, now }),
+            yield* makeThreadCreatedEvent({ idAllocator: allocator, threadId, projectId, now }),
             {
               id: yield* allocator.allocate.event({ threadId }),
               type: "provider-thread.updated",
@@ -3765,7 +3777,9 @@ it.effect.each(["disconnect", "runtime_error"] as const)(
         const voice = yield* manager
           .startVoiceSession({ threadId, offerSdp: "offer" })
           .pipe(Stream.runDrain, Effect.forkChild);
-        yield* Deferred.await(started);
+        const startupBrief = yield* Deferred.await(started);
+        assert.include(startupBrief ?? "", "Use the native microphone");
+        assert.notInclude(startupBrief ?? "", "Unrelated meeting");
         assert.equal((yield* Ref.get(state)).resumeCount, 1);
         yield* TestClock.adjust("2 seconds");
         assert.isTrue(Option.isSome(yield* manager.get(providerSessionId)));
@@ -3785,13 +3799,17 @@ it.effect.each(["disconnect", "runtime_error"] as const)(
             state,
             idleTimeoutMs: 1000,
             runtime: {
-              startVoiceSession: () =>
-                Stream.fromEffect(Deferred.succeed(started, undefined)).pipe(
+              startVoiceSession: ({ startupBrief }) =>
+                Stream.fromEffect(Deferred.succeed(started, startupBrief)).pipe(
                   Stream.drain,
                   Stream.concat(Stream.never),
                 ),
             },
-          }),
+          }).pipe(
+            Layer.merge(ProjectBrief.layer),
+            Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-voice-project-" })),
+            Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          ),
         ),
       );
     }),

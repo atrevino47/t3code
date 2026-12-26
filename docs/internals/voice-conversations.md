@@ -32,7 +32,18 @@ continuation. If Codex finished before the interrupt, the adapter adopts the
 completed turn and replays its events once. Unavailable history after a
 reconnect produces an error to avoid repeating work.
 
+The host builds startup items from the bound thread's recent visible messages
+and [project context](../../apps/server/src/orchestration-v2/ProjectContext.ts).
+It does not enable the native startup scan of other sessions and workspace files.
+Shared project notes and optional private continuity are historical evidence.
+The live model receives no new permissions.
+
+The adapter serializes spoken results, delayed status changes and short notices
+from the current app thread. Replacing the call releases its receiver. A spoken
+cancellation requires two distinct final user transcripts within 20 seconds,
+with an acknowledged prompt between them and the same native turn still active.
+
 For a successful handoff, `thread/realtime/appendSpeech` sends a short final
-answer back to the call. Commentary, partial answers and long replies stay on
-screen. Live captions are transient. [Voice input](../user/voice-input.md) remains
+answer or an excerpt back to the call. Commentary, partial answers and the
+full text of long replies stay on screen. Live captions are transient. [Voice input](../user/voice-input.md) remains
 available for dictating a draft.

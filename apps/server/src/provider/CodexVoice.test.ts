@@ -37,6 +37,9 @@ const makeFakeClient = Effect.gen(function* () {
   let account: unknown = { type: "chatgpt", planType: "plus", email: null };
   let config: unknown = { chatgpt_base_url: "https://chatgpt.com/backend-api" };
   let modelProvider = "openai";
+  let history: ReadonlyArray<unknown> = [];
+  let onHistory: Effect.Effect<void> = Effect.void;
+  const historyRequests: Array<unknown> = [];
   let usage: unknown = { ordinaryUsageAllowed: true, rateLimits: {} };
   let onStart: Effect.Effect<void, CodexErrors.CodexAppServerError> = Effect.void;
   let onStop: Effect.Effect<void, CodexErrors.CodexAppServerError> = Effect.void;
@@ -70,6 +73,10 @@ const makeFakeClient = Effect.gen(function* () {
       }),
     raw: {
       request: (method: string, params: unknown) => {
+        if (method === "thread/turns/list") {
+          historyRequests.push(params);
+          return onHistory.pipe(Effect.as({ data: history }));
+        }
         if (method === "thread/realtime/appendSpeech") scheduledSpeechCount += 1;
         return Effect.gen(function* () {
           if (method === "thread/realtime/appendSpeech") yield* onSpeech;
@@ -107,6 +114,11 @@ const makeFakeClient = Effect.gen(function* () {
   return {
     client,
     requests,
+    historyRequests,
+    setHistory: (turns: ReadonlyArray<unknown>, beforeRead: Effect.Effect<void> = Effect.void) => {
+      history = turns;
+      onHistory = beforeRead;
+    },
     emit,
     startRequested,
     secondStartRequested,
@@ -178,7 +190,7 @@ describe("readSpeakableAnswer", () => {
     );
     NodeAssert.equal(
       readSpeakableAnswer({ type: "agentMessage", text: "All green.", phase: "future_phase" }),
-      "All green.",
+      undefined,
     );
   });
 
@@ -201,11 +213,25 @@ describe("readSpeakableAnswer", () => {
     );
   });
 
-  it("leaves oversized answers on screen only", () => {
-    NodeAssert.equal(
-      readSpeakableAnswer({ type: "agentMessage", text: "x".repeat(5000), phase: "final_answer" }),
-      undefined,
-    );
+  it("speaks a bounded result from long answers without reading code or hidden text", () => {
+    const answer = readSpeakableAnswer({
+      type: "agentMessage",
+      phase: "final_answer",
+      text:
+        "**All 42 tests passed.**\n\n```sh\nprivate shell output\n```\n\n" +
+        "More detail. ".repeat(500),
+    });
+    NodeAssert.ok(answer && answer.startsWith("All 42 tests passed."));
+    NodeAssert.ok(answer.length < 1_000);
+    NodeAssert.doesNotMatch(answer, /private shell output/);
+    NodeAssert.match(answer, /thread/);
+    for (const item of [
+      { phase: "final_answer", text: "[ANALYSIS] Hidden." },
+      { phase: "final_answer", text: "Hidden.", moderation: { display: { mode: "hide" } } },
+      { phase: "final_answer", text: "Hidden.", delivery: "async" },
+    ]) {
+      NodeAssert.equal(readSpeakableAnswer({ type: "agentMessage", ...item }), undefined);
+    }
   });
 });
 
@@ -259,25 +285,113 @@ describe("makeCodexVoice", () => {
           NodeAssert.match(error.detail, /Included ChatGPT usage/);
         }
         NodeAssert.deepEqual(fake.requests, []);
+        NodeAssert.deepEqual(fake.historyRequests, []);
       }),
     ),
+  );
+
+  it.effect(
+    "seeds only bounded visible history from the verified thread and quotes the project brief",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeClient;
+        const voice = yield* makeCodexVoice(fake.client, yield* Effect.scope);
+        const user = (text: string) => ({ type: "userMessage", content: [{ type: "text", text }] });
+        fake.setHistory([
+          {
+            status: "completed",
+            items: [
+              user(
+                delegation("Check the fix").replace(
+                  "</realtime_delegation>",
+                  "<transcript_delta>PRIVATE</transcript_delta></realtime_delegation>",
+                ),
+              ),
+              { type: "reasoning", text: "PRIVATE" },
+              { type: "commandExecution", aggregatedOutput: "PRIVATE" },
+              { type: "agentMessage", phase: "commentary", text: "PRIVATE" },
+              { type: "agentMessage", phase: "final_answer", text: "All green." },
+            ],
+          },
+          {
+            status: "completed",
+            items: [
+              user("<external_note>PRIVATE</external_note>"),
+              user("# AGENTS.md instructions for /workspace\n<INSTRUCTIONS>PRIVATE</INSTRUCTIONS>"),
+              user(
+                delegation("PRIVATE").replace(
+                  "<input>",
+                  "<source>transcript_tail_flush</source><input>",
+                ),
+              ),
+              user("Find the bug"),
+              { type: "agentMessage", text: "Found it.", phase: "final_answer" },
+              { type: "agentMessage", text: "PRIVATE", moderation: { display: { mode: "hide" } } },
+            ],
+          },
+        ]);
+        const fiber = yield* voice
+          .start({
+            providerThreadId: PROVIDER_THREAD,
+            offerSdp: "offer",
+            startupBrief: "Project Acme " + "a".repeat(30_000) + "PRIVATE",
+          })
+          .pipe(Stream.runDrain, Effect.forkChild);
+        yield* Deferred.await(fake.startRequested);
+        NodeAssert.deepEqual(fake.historyRequests, [
+          {
+            threadId: PROVIDER_THREAD,
+            limit: 6,
+            itemsView: "summary",
+            deferImages: true,
+            sortDirection: "desc",
+          },
+        ]);
+        const { initialItems } = fake.requests[0]!.params as {
+          initialItems: Array<{ role: string; text: string }>;
+        };
+        NodeAssert.doesNotMatch(JSON.stringify(initialItems), /PRIVATE|transcript_delta/);
+        NodeAssert.ok(
+          initialItems.some((item) => item.role === "user" && item.text.includes("Project Acme")),
+        );
+        NodeAssert.ok(
+          !initialItems.some(
+            (item) => item.role === "developer" && item.text.includes("Project Acme"),
+          ),
+        );
+        NodeAssert.ok(JSON.stringify(initialItems).length < 10_000);
+        NodeAssert.deepEqual(initialItems.filter((item) => item.role !== "developer").slice(-4), [
+          { role: "user", text: "Find the bug" },
+          { role: "assistant", text: "Found it." },
+          { role: "user", text: "Check the fix" },
+          { role: "assistant", text: "All green." },
+        ]);
+        yield* Fiber.interrupt(fiber);
+      }).pipe(Effect.scoped),
   );
 
   it.effect("starts a WebRTC realtime session and relays signaling until Codex closes it", () =>
     Effect.gen(function* () {
       const voice = yield* startVoice;
-      NodeAssert.deepEqual(voice.requests[0], {
-        method: "thread/realtime/start",
-        params: {
-          threadId: PROVIDER_THREAD,
-          outputModality: "audio",
-          transport: { type: "webrtc", sdp: "v=offer\r\n" },
-          version: "v3",
-          clientManagedHandoffs: true,
-          includeStartupContext: false,
-          model: "gpt-live-1.1-codex",
+      const { initialItems, ...params } = voice.requests[0]!.params as {
+        initialItems: Array<{ role: string }>;
+      };
+      NodeAssert.equal(initialItems[0]?.role, "developer");
+      NodeAssert.deepEqual(
+        { method: voice.requests[0]!.method, params },
+        {
+          method: "thread/realtime/start",
+          params: {
+            threadId: PROVIDER_THREAD,
+            outputModality: "audio",
+            transport: { type: "webrtc", sdp: "v=offer\r\n" },
+            version: "v3",
+            clientManagedHandoffs: true,
+            includeStartupContext: false,
+            model: "gpt-live-1.1-codex",
+          },
         },
-      });
+      );
 
       yield* voice.emit("thread/realtime/started", { threadId: PROVIDER_THREAD, version: "v3" });
       yield* voice.emit("thread/realtime/sdp", { threadId: PROVIDER_THREAD, sdp: "v=answer\r\n" });
@@ -592,8 +706,8 @@ describe("makeCodexVoice", () => {
             .start({ providerThreadId: PROVIDER_THREAD, offerSdp: "offer" })
             .pipe(Stream.runCollect, Effect.forkChild);
           yield* Deferred.await(fake.startRequested);
-          yield* voice.expectSpokenTurn("voice-message");
-          yield* voice.registerTurn("voice-message", "delegated");
+          yield* voice.expectSpokenTurn(PROVIDER_THREAD, "voice-message");
+          yield* voice.registerTurn(PROVIDER_THREAD, "voice-message", "delegated");
           yield* fake.emit("item/completed", {
             threadId: PROVIDER_THREAD,
             turnId: "delegated",
@@ -664,6 +778,20 @@ describe("makeCodexVoice", () => {
     }),
   );
 
+  it.effect("does not send an offer if access changes while fetching the thread context", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeClient;
+      const voice = yield* makeCodexVoice(fake.client, yield* Effect.scope);
+      fake.setHistory([], fake.emit("account/updated", { authMode: "apikey", planType: null }));
+      const error = yield* voice
+        .start({ providerThreadId: PROVIDER_THREAD, offerSdp: "offer" })
+        .pipe(Stream.runDrain, Effect.flip);
+      NodeAssert.ok(isCodexVoiceSessionError(error));
+      NodeAssert.match(error.detail, /sign-in changed/);
+      NodeAssert.deepEqual(fake.requests, []);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("stops when the subscription is replaced with an API key", () =>
     Effect.gen(function* () {
       const voice = yield* startVoice;
@@ -701,9 +829,16 @@ describe("makeCodexVoice", () => {
       Effect.gen(function* () {
         const fake = yield* makeFakeClient;
         const voice = yield* makeCodexVoice(fake.client, yield* Effect.scope);
+        const receivers = new Set<(text: string) => void>();
         const start = () =>
           voice
-            .start({ providerThreadId: PROVIDER_THREAD, offerSdp: "offer" })
+            .start({ providerThreadId: PROVIDER_THREAD, offerSdp: "offer" }, Effect.void, {
+              currentTask: Effect.undefined,
+              subscribeNotices: (receive) => {
+                receivers.add(receive);
+                return () => receivers.delete(receive);
+              },
+            })
             .pipe(Stream.runCollect, Effect.forkChild({ startImmediately: true }));
         const first = yield* start();
         yield* Deferred.await(fake.startRequested);
@@ -714,8 +849,8 @@ describe("makeCodexVoice", () => {
             Effect.andThen(Deferred.await(releaseSpeech)),
           ),
         );
-        yield* voice.expectSpokenTurn("voice-message");
-        yield* voice.registerTurn("voice-message", "delegated");
+        yield* voice.expectSpokenTurn(PROVIDER_THREAD, "voice-message");
+        yield* voice.registerTurn(PROVIDER_THREAD, "voice-message", "delegated");
         yield* fake.emit("item/completed", {
           threadId: PROVIDER_THREAD,
           turnId: "delegated",
@@ -727,6 +862,7 @@ describe("makeCodexVoice", () => {
         });
         yield* Deferred.await(speechEntered);
         const replacement = yield* start();
+        for (const receive of receivers) receive("Stale notice.");
         const whileSpeaking = fake.requests.map(({ method }) => method);
         yield* Deferred.succeed(releaseSpeech, undefined);
         NodeAssert.deepEqual(whileSpeaking, ["thread/realtime/start"]);
@@ -741,7 +877,10 @@ describe("makeCodexVoice", () => {
           ],
         );
         yield* Fiber.join(first);
+        NodeAssert.equal(receivers.size, 1);
         yield* Fiber.interrupt(replacement);
+        NodeAssert.equal(receivers.size, 0);
+        NodeAssert.equal(fake.scheduledSpeechCount, 1);
       }),
     ),
   );
@@ -756,8 +895,8 @@ describe("makeCodexVoice", () => {
         .pipe(Stream.runCollect, Effect.forkChild);
       yield* Deferred.await(fake.startRequested);
 
-      yield* voice.expectSpokenTurn("voice-message");
-      yield* voice.registerTurn("typed-message", "typed");
+      yield* voice.expectSpokenTurn(PROVIDER_THREAD, "voice-message");
+      yield* voice.registerTurn(PROVIDER_THREAD, "typed-message", "typed");
       yield* fake.emit("item/started", {
         threadId: PROVIDER_THREAD,
         turnId: "typed",
@@ -781,12 +920,12 @@ describe("makeCodexVoice", () => {
         threadId: PROVIDER_THREAD,
         turn: { id: "typed", status: "completed" },
       });
-      yield* voice.registerTurn("voice-message", "capacity-failed");
+      yield* voice.registerTurn(PROVIDER_THREAD, "voice-message", "capacity-failed");
       yield* fake.emit("turn/completed", {
         threadId: PROVIDER_THREAD,
         turn: { id: "capacity-failed", status: "failed" },
       });
-      yield* voice.registerTurn("voice-message", "resubmitted");
+      yield* voice.registerTurn(PROVIDER_THREAD, "voice-message", "resubmitted");
       yield* fake.emit("item/started", {
         threadId: PROVIDER_THREAD,
         turnId: "resubmitted",
@@ -808,7 +947,7 @@ describe("makeCodexVoice", () => {
 
       yield* Deferred.await(fake.speechRequested);
       NodeAssert.equal(fake.scheduledSpeechCount, 1);
-      yield* voice.registerTurn("voice-message", "after-success");
+      yield* voice.registerTurn(PROVIDER_THREAD, "voice-message", "after-success");
       yield* fake.emit("item/completed", {
         threadId: PROVIDER_THREAD,
         turnId: "after-success",
@@ -834,6 +973,38 @@ describe("makeCodexVoice", () => {
         ],
       );
       yield* Fiber.interrupt(fiber);
+    }),
+  );
+
+  it.effect("gives delayed progress from activity labels without disclosing any payloads", () =>
+    Effect.gen(function* () {
+      const voice = yield* startVoice;
+      const threadId = PROVIDER_THREAD;
+      const turnId = "voice-progress";
+      yield* voice.emit("item/started", {
+        threadId,
+        turnId,
+        item: { type: "userMessage", content: [{ type: "text", text: delegation("test") }] },
+      });
+      for (const item of [
+        { type: "commandExecution", command: "PRIVATE", aggregatedOutput: "PRIVATE" },
+        { type: "reasoning", summary: ["PRIVATE"] },
+        { type: "agentMessage", phase: "commentary", text: "PRIVATE" },
+      ])
+        yield* voice.emit("item/started", { threadId, turnId, item });
+      const speech = () => voice.requests.filter(({ method }) => method.endsWith("/appendSpeech"));
+      NodeAssert.equal(speech().length, 0);
+      yield* TestClock.adjust("25 seconds");
+      NodeAssert.equal(speech().length, 1);
+      NodeAssert.doesNotMatch(JSON.stringify(speech()), /PRIVATE/);
+      yield* voice.emit("item/started", { threadId, turnId, item: { type: "fileChange" } });
+      yield* voice.emit("turn/completed", {
+        threadId,
+        turn: { id: turnId, status: "interrupted" },
+      });
+      yield* TestClock.adjust("2 minutes");
+      NodeAssert.equal(speech().length, 1);
+      yield* Fiber.interrupt(voice.fiber);
     }),
   );
 

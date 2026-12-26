@@ -85,6 +85,7 @@ import { readLoginShellVariables } from "../os-jank.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
+import { projectContext } from "./ProjectContext.ts";
 import * as AgentPullRequestEnds from "./AgentPullRequestEnds.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
@@ -613,6 +614,7 @@ export const layerWithOptions = (
       >(new Map());
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
       const providerEventIngestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const projectEvidence = yield* projectContext;
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
       const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
       const threadViewers = yield* ThreadViewers.ThreadViewers;
@@ -4136,9 +4138,25 @@ export const layerWithOptions = (
                 loaded !== undefined && isLoadKeyFor(loaded, providerThread)
                   ? providerThread
                   : yield* runtime.resumeThread({ providerThread, threadId: input.threadId });
+              const project = Option.isSome(projectService)
+                ? yield* projectService.value
+                    .getById(projection.thread.projectId)
+                    .pipe(Effect.orElseSucceed(() => Option.none()))
+                : Option.none();
+              const startupBrief = yield* projectEvidence.forVoice(
+                {
+                  thread: projection.thread,
+                  interactive: true,
+                  providerInstanceId: runtime.instanceId,
+                  driver: runtime.driver,
+                },
+                projection.thread.title,
+                Option.getOrUndefined(project)?.title,
+              );
               return runtime
                 .startVoiceSession({
                   providerThread: loadedThread,
+                  startupBrief,
                   offerSdp: input.offerSdp,
                 })
                 .pipe(Stream.interruptWhen(Deferred.await(entry.sessionClosed)));

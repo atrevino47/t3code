@@ -1157,6 +1157,8 @@ export interface ProviderAdapterSessionRuntime {
    */
   readonly startVoiceSession?: (input: {
     readonly providerThread: OrchestrationV2ProviderThread;
+    /** Bounded project evidence from the host. Never supplied in the client offer. */
+    readonly startupBrief?: string;
     readonly offerSdp: string;
   }) => Stream.Stream<ProviderVoiceSessionEvent, ProviderAdapterError>;
   readonly rollbackThread: (
