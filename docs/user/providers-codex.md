@@ -63,7 +63,7 @@ Using your signed-in Chrome profile via [OpenAI's Chrome extension](https://lear
 
 ## Voice conversations
 
-Use **Use existing CLI** in the Codex provider settings and sign in to Codex with
+Select **Use existing CLI** in the Codex provider settings and sign in to Codex with
 a ChatGPT subscription. Send one message to start a thread. When the waveform
 button appears in the composer, tap it and allow microphone access. On web and
 desktop you can also press **F8**, send `/voice`, or use the command palette.

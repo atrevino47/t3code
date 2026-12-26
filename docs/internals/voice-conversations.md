@@ -34,5 +34,5 @@ reconnect produces an error to avoid repeating work.
 
 For a successful handoff, `thread/realtime/appendSpeech` sends a short final
 answer back to the call. Commentary, partial answers and long replies stay on
-screen. Live captions are transient. [Voice input](voice-input.md) remains
+screen. Live captions are transient. [Voice input](../user/voice-input.md) remains
 available for dictating a draft.
