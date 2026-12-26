@@ -24,6 +24,23 @@ const makeRecordingSqliteClientLayer = () => {
   return { opened, layer };
 };
 
+it.effect("isolates schema changes and reapplies foreign keys on every in-memory database", () =>
+  Effect.gen(function* () {
+    const open = Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const [head] = yield* sql`SELECT MAX(migration_id) AS id FROM effect_sql_migrations`;
+      assert.equal(head?.id, BUILD_MIGRATION_HEAD);
+      const [keys] = yield* sql`PRAGMA foreign_keys`;
+      assert.equal(keys?.foreign_keys, 1);
+      yield* sql`CREATE TABLE fixture_only (id INTEGER PRIMARY KEY)`;
+      yield* sql`PRAGMA foreign_keys = OFF`;
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory));
+
+    yield* open;
+    yield* open;
+  }),
+);
+
 it.effect("upgrades an existing database on a read-write worker connection", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
