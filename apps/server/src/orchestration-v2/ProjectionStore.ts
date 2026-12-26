@@ -872,6 +872,8 @@ export type ActiveThreadListEntry = Pick<
 
 export interface ActiveThreadPageQuery {
   readonly projectId: ProjectId | null;
+  readonly includeSubagents?: boolean | undefined;
+  readonly settled?: boolean | undefined;
   readonly cursor: number;
   readonly limit: number;
 }
@@ -14899,7 +14901,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
 
     const listActiveThreadPage: ProjectionStoreV2Shape["listActiveThreadPage"] = Effect.fn(
       "ProjectionStore.listActiveThreadPage",
-    )(function* ({ projectId, cursor, limit }) {
+    )(function* ({ projectId, cursor, limit, includeSubagents, settled }) {
       const projectFilter =
         projectId === null
           ? sql``
@@ -14908,6 +14910,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         AND t.updated_at BETWEEN
           (SELECT MIN(updated_at) FROM orchestration_v2_projection_threads WHERE project_id = ${projectId})
           AND (SELECT MAX(updated_at) FROM orchestration_v2_projection_threads WHERE project_id = ${projectId})`;
+      // As in listActiveThreads, a remote delegation has both a source environment and a thread.
+      const delegationFilter =
+        includeSubagents === false
+          ? sql`AND ${indexedField("$.lineage.relationshipToParent")} IS NOT 'subagent'
+            AND (${indexedField("$.delegatedFrom.environmentId")} IS NULL
+              OR ${indexedField("$.delegatedFrom.threadId")} IS NULL)`
+          : sql``;
+      const settlementFilter =
+        settled === undefined
+          ? sql``
+          : sql`AND ${indexedField("$.settledOverride")} ${settled ? sql`IS` : sql`IS NOT`} 'settled'`;
       // Read whole timestamp ties at both page edges. SQLite's binary id order differs
       // from localeCompare, so only JavaScript can decide which tied ids belong on the page.
       const rows = yield* sql<{
@@ -14923,6 +14936,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             AND ${indexedField("$.lineage.sideChat")} IS NOT 1
             AND ${indexedField("$.lineage.workflowStep")} IS NOT 1
             ${projectFilter}
+            ${delegationFilter}
+            ${settlementFilter}
         ), page AS MATERIALIZED (
           SELECT updated_at FROM active ORDER BY updated_at DESC LIMIT ${limit} OFFSET ${cursor}
         ), counts AS (
