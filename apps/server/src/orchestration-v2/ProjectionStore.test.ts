@@ -3779,6 +3779,26 @@ it.effect("SQL list older settled threads below a cursor", () =>
     assert.isTrue(step?.lineage.workflowStep);
     assert.deepEqual(yield* list(before, 0, [ProjectId.make("project:b")]), scoped);
     assert.notInclude((yield* list(before, 10)).threadIds, id("step"));
+
+    // All updates tie. Filter local and remote children before counting and cutting the page.
+    for (const { settled, cursor, total, ids } of [
+      { settled: true, cursor: 1, total: 6, ids: [id("recent"), id("d")] },
+      { settled: true, cursor: 6, total: 6, ids: [] },
+      { settled: false, cursor: 0, total: 1, ids: [id("unsettled")] },
+    ]) {
+      const page = yield* store.listActiveThreadPage({
+        projectId: null,
+        includeSubagents: false,
+        settled,
+        cursor,
+        limit: 2,
+      });
+      assert.equal(page.total, total);
+      assert.deepEqual(
+        page.threads.map((thread) => thread.id),
+        ids,
+      );
+    }
   }).pipe(Effect.provide(layerTest)),
 );
 

@@ -4251,17 +4251,21 @@ const make = Effect.gen(function* () {
             );
       const cursor = input.cursor ?? 0;
       const limit = input.limit ?? DEFAULT_THREAD_LIST_LIMIT;
-      const unfiltered =
+      const canPageByIndex =
         !archived &&
         threadId === undefined &&
-        input.includeSubagents !== false &&
         input.titleContains === undefined &&
-        input.settled === undefined &&
         statuses === null &&
         input.snoozed === undefined;
-      const listing = unfiltered
+      const listing = canPageByIndex
         ? yield* threadManagement
-            .listActiveThreadPage({ projectId, cursor, limit })
+            .listActiveThreadPage({
+              projectId,
+              cursor,
+              limit,
+              includeSubagents: input.includeSubagents,
+              settled: input.settled,
+            })
             .pipe(Effect.mapError(listFailure))
         : yield* threadManagement
             .listProjectThreads({
