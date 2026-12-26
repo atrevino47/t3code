@@ -12610,6 +12610,7 @@
   "d8b3760b9675b6d7": "Microphone access was denied.",
   "e6a2290123ca60a0": "No microphone was found.",
   "7856b6948aa7961b": "Voice conversation failed.",
+  "77d3d0dfa078c806": "Voice connection was lost.",
   "20aa80a9ea729073": "The provider session is no longer running. Send a message first.",
   "f9e2186b2d379f76": "Start voice conversation",
   "6b3710c78195e8f1": "Stop voice conversation",

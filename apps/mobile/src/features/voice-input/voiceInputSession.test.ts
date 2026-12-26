@@ -124,6 +124,22 @@ describe("global voice input", () => {
     },
   );
 
+  it("keeps inline playback from overriding a native call's headset route", async () => {
+    const call = acquireAudioSession("nativeCall");
+    audio.setMode.mockClear();
+    expect(await activateAudioSession(call)).toBe(true);
+    const blocked = acquireAudioSession("playback");
+    expect(await activateAudioSession(blocked)).toBe(false);
+    await releaseAudioSession(blocked);
+    expect(isAudioSessionOwner(call)).toBe(true);
+    await releaseAudioSession(call);
+    expect(audio.setMode).not.toHaveBeenCalled();
+    const playback = acquireAudioSession("playback");
+    expect(await activateAudioSession(playback)).toBe(true);
+    await releaseAudioSession(playback);
+    vi.clearAllMocks();
+  });
+
   it.each([{ selection: { start: 6, end: 6 }, expected: "hello spoken text world", cursor: 18 }])(
     "keeps the starting selection $selection after navigation",
     async ({ selection, expected, cursor }) => {

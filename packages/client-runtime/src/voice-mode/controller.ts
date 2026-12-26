@@ -5,6 +5,8 @@ import type {
   ProviderVoiceTranscriptRole,
 } from "@t3tools/contracts/provider";
 
+import { deadlineAfter, deadlineStore } from "../clock.ts";
+
 /** Clients own WebRTC audio; environments relay only signaling and captions.
  * Structural interfaces support both browser and React Native WebRTC. */
 
@@ -62,10 +64,18 @@ export interface VoiceSessionHandlers {
   readonly onEnd: () => void;
 }
 
+interface VoiceAudioSession {
+  readonly onConnected?: () => void;
+  /** A native deadline can keep running while the platform suspends JS timers. */
+  readonly onReconnecting?: (timeoutMs: number, expired: () => void) => void;
+}
+
 export interface VoiceModePlatform {
   readonly resolveMessage?: M;
   readonly validateTarget?: (target: VoiceSessionTarget) => Promise<void>;
   readonly requestMicrophonePermission?: () => Promise<{ readonly granted: boolean }>;
+  /** Prepare native audio after permission. Aborted on every exit, including during startup. */
+  readonly prepareAudio?: (signal: AbortSignal) => Promise<VoiceAudioSession | void>;
   readonly createPeerConnection: () => VoicePeerConnection;
   /** Resolves an echo-cancelled microphone stream, prompting for permission if needed. */
   readonly getMicrophone: () => Promise<VoiceMediaStream>;
@@ -78,7 +88,7 @@ export interface VoiceModePlatform {
   ) => () => void;
 }
 
-export type VoiceModePhase = "idle" | "connecting" | "active";
+export type VoiceModePhase = "idle" | "connecting" | "active" | "reconnecting";
 
 export interface VoiceCaption {
   readonly role: ProviderVoiceTranscriptRole;
@@ -105,6 +115,7 @@ export interface VoiceLevels {
 }
 
 const VOICE_CONNECT_TIMEOUT_MS = 20_000;
+const VOICE_RECOVERY_TIMEOUT_MS = 12_000;
 const LEVEL_SAMPLE_INTERVAL_MS = 100;
 const MAX_CAPTIONS = 4;
 const MAX_CAPTION_CHARS = 1024;
@@ -180,6 +191,9 @@ function describeError(cause: unknown, resolve: M = mSource): string {
 }
 
 interface ActiveSession {
+  readonly audio: AbortController;
+  route?: VoiceAudioSession;
+  recoverUntil: number | null;
   readonly target: VoiceSessionTarget;
   microphone: VoiceMediaStream | null;
   peer: VoicePeerConnection | null;
@@ -243,6 +257,8 @@ export class VoiceModeController {
   async start(target: VoiceSessionTarget): Promise<void> {
     this.stop();
     const session: ActiveSession = {
+      audio: new AbortController(),
+      recoverUntil: null,
       target,
       microphone: null,
       peer: null,
@@ -275,6 +291,11 @@ export class VoiceModeController {
           this.fail(session, resolveMessage(msg`Microphone access was denied.`));
           return;
         }
+      }
+      if (this.platform.prepareAudio) {
+        const route = await this.platform.prepareAudio(session.audio.signal);
+        if (this.session !== session) return;
+        if (route) session.route = route;
       }
       const microphone = await this.platform.getMicrophone();
       if (this.session !== session) {
@@ -309,11 +330,29 @@ export class VoiceModeController {
       );
       peer.addEventListener("connectionstatechange", () => {
         if (this.session !== session) return;
-        if (peer.connectionState === "connected") {
-          session.peerConnected = true;
+        const lost = () => this.fail(session, resolveMessage(msg`Voice connection was lost.`));
+        // Mobile timers may be suspended during a lock. Never accept a late recovery.
+        if (deadlineStore(session.recoverUntil).getSnapshot()) {
+          lost();
+          return;
+        }
+        session.peerConnected = peer.connectionState === "connected";
+        if (session.peerConnected) {
           this.maybeActivate(session);
         } else if (peer.connectionState === "failed" || peer.connectionState === "closed") {
-          this.fail(session, "Voice connection was lost.");
+          lost();
+        } else if (this.state.phase === "active") {
+          // ICE retries on the existing peer. Replaying openSession would evict a newer device.
+          session.recoverUntil = deadlineAfter(VOICE_RECOVERY_TIMEOUT_MS);
+          const expired = () => {
+            if (session.connectTimer === timer) lost();
+          };
+          const timer = setTimeout(expired, VOICE_RECOVERY_TIMEOUT_MS);
+          session.connectTimer = timer;
+          this.setState({ ...this.state, phase: "reconnecting" });
+          if (this.session === session && session.connectTimer === timer) {
+            session.route?.onReconnecting?.(VOICE_RECOVERY_TIMEOUT_MS, expired);
+          }
         }
       });
       for (const track of audioTracks) {
@@ -419,13 +458,21 @@ export class VoiceModeController {
     if (!session.backendStarted || !session.peerConnected || this.state.phase === "active") return;
     if (session.connectTimer) clearTimeout(session.connectTimer);
     session.connectTimer = null;
-    session.levelTimer = setInterval(() => this.sampleLevels(session), LEVEL_SAMPLE_INTERVAL_MS);
+    session.recoverUntil = null;
+    session.levelTimer ??= setInterval(() => this.sampleLevels(session), LEVEL_SAMPLE_INTERVAL_MS);
     this.setState({ ...this.state, phase: "active" });
+    if (this.session === session && session.peerConnected) session.route?.onConnected?.();
   }
 
   private sampleLevels(session: ActiveSession): void {
     // Native getStats serializes the whole report, so never stack calls.
-    if (this.levelListeners.size === 0 || !session.peer || session.sampling) return;
+    if (
+      !session.peerConnected ||
+      this.levelListeners.size === 0 ||
+      !session.peer ||
+      session.sampling
+    )
+      return;
     session.sampling = true;
     session.peer
       .getStats()
@@ -481,6 +528,7 @@ export class VoiceModeController {
     session.events?.close();
     session.peer?.close();
     session.microphone?.release?.();
+    session.audio.abort();
     for (const listener of this.levelListeners) listener({ microphone: 0, speaker: 0 });
   }
 

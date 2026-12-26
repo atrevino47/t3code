@@ -1,7 +1,7 @@
 import { AudioModule, setAudioModeAsync, setIsAudioActiveAsync } from "expo-audio";
 
 type AudioSessionToken = {
-  readonly kind: "playback" | "recording";
+  readonly kind: "playback" | "recording" | "nativeCall";
   readonly onCancel?: () => void;
   readonly onRelease?: () => void;
   released: boolean;
@@ -47,7 +47,7 @@ export function acquireAudioSession(
   onRelease?: () => void,
 ) {
   const token: AudioSessionToken = { kind, onCancel, onRelease, released: false };
-  if (kind === "playback" && owner?.kind === "recording" && !owner.released) return token;
+  if (kind === "playback" && owner && owner.kind !== "playback" && !owner.released) return token;
   const previous = owner;
   // Publish before cancelling the old player, including callbacks already queued by Expo.
   AudioModule.setAudioSessionOwner?.(true);
@@ -66,18 +66,20 @@ export function activateAudioSession(
     readonly nativePlayback?: boolean;
     readonly allowBluetoothRecording?: boolean;
     readonly backgroundPlayback?: boolean;
+    readonly backgroundRecording?: boolean;
     readonly mixWithOthers?: boolean;
   } = {},
 ): Promise<boolean> {
   return enqueue(async () => {
     if (!isAudioSessionOwner(token)) return false;
-    // Video configures and activates its own native session, including moviePlayback on iOS.
-    if (options.nativePlayback) return true;
+    // Expo's Android mode setter forces speakerphone, overriding the headset selected by our call.
+    if (options.nativePlayback || token.kind === "nativeCall") return true;
     await setAudioModeAsync({
       allowsRecording: token.kind === "recording",
-      ...(token.kind === "recording" && options.allowBluetoothRecording === false
-        ? { allowBluetoothRecording: false }
+      ...(token.kind === "recording" && options.allowBluetoothRecording !== undefined
+        ? { allowBluetoothRecording: options.allowBluetoothRecording }
         : {}),
+      ...(options.backgroundRecording ? { allowsBackgroundRecording: true } : {}),
       interruptionMode: options.mixWithOthers ? "mixWithOthers" : "doNotMix",
       playsInSilentMode: true,
       shouldPlayInBackground: options.backgroundPlayback ?? false,

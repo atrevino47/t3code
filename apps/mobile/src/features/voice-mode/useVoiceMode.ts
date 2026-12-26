@@ -1,18 +1,31 @@
+import { useAtomSet } from "@effect/atom-react";
+import { useFocusEffect } from "@react-navigation/native";
+import { voiceInputBlocksSubmission } from "@t3tools/client-runtime/voice-input";
 import type {
   VoiceModePhase,
   VoiceModeState,
   VoiceSessionTarget,
 } from "@t3tools/client-runtime/voice-mode";
-import { useMessages } from "gt-react-native";
-import { useCallback, useEffect, useSyncExternalStore } from "react";
-import { Alert } from "react-native";
-import { useNavigationState, useRoute } from "@react-navigation/native";
+import * as Atom from "effect/reactivity/Atom";
+import { msg } from "gt-react-native";
+import { useCallback, useSyncExternalStore } from "react";
 
-import { voiceMode } from "./voiceMode";
-import { resolveVoiceModeNotice } from "./voiceModePresentation";
+import * as Dialog from "../../components/ui/Dialog";
+import type { MessageResolver } from "../../i18n/messages";
+import { appAtomRegistry } from "../../state/atom-registry";
+import { voiceInputAtom } from "../voice-input/VoiceInputProvider";
+import { supportsBackgroundVoice } from "./voiceAudio";
+import { startMobileVoice, voiceMode } from "./voiceMode";
 
 export function useVoiceModeState(): VoiceModeState {
   return useSyncExternalStore(voiceMode.subscribe, voiceMode.getState);
+}
+
+export function useActiveVoiceTarget() {
+  return useSyncExternalStore(voiceMode.subscribe, () => {
+    const state = voiceMode.getState();
+    return state.phase === "idle" ? null : state.target;
+  });
 }
 
 /** This thread's conversation phase. A primitive, so captions do not re-render the caller. */
@@ -26,61 +39,42 @@ export function useVoiceModePhase(target: VoiceSessionTarget): VoiceModePhase {
   return useSyncExternalStore(voiceMode.subscribe, getSnapshot);
 }
 
-/**
- * Ties a conversation to the screen showing its thread: leaving the thread
- * ends it. Screens pushed over the thread (files, review, settings) keep it
- * running, like a call; its controls return with the thread.
- * Also reports failures and remote endings for this thread, once.
- */
-export function useVoiceModeThreadLifecycle(target: VoiceSessionTarget): void {
-  const { environmentId, threadId } = target;
-  const routeName = useRoute().name;
-  const m = useMessages();
-  const isVisibleThread = useNavigationState((state) => {
-    const route = state.routes.findLast(
-      (route) => route.name === "Thread" || route.name === "ThreadInspectorFullscreen",
-    );
-    const params = route?.params;
-    return (
-      params != null &&
-      "threadId" in params &&
-      "environmentId" in params &&
-      String(params.threadId) === threadId &&
-      String(params.environmentId) === environmentId
-    );
-  });
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Synchronize the WebRTC lifetime with the visible native thread.
-  useEffect(() => {
-    if (!isVisibleThread && voiceMode.isActiveFor({ environmentId, threadId })) voiceMode.stop();
-  }, [environmentId, threadId, isVisibleThread]);
+export const focusedVoiceStripAtom = Atom.make<VoiceSessionTarget | null>(null);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Release the native call when its owning thread screen unmounts.
-  useEffect(
-    () => () => {
-      if (
-        (routeName === "Thread" || routeName === "ThreadInspectorFullscreen") &&
-        voiceMode.isActiveFor({ environmentId, threadId })
-      )
-        voiceMode.stop();
-    },
-    [environmentId, threadId, routeName],
+export function useFocusedVoiceStrip(target: VoiceSessionTarget | null) {
+  const setFocused = useAtomSet(focusedVoiceStripAtom);
+  useFocusEffect(
+    useCallback(() => {
+      if (!target) return;
+      setFocused(target);
+      return () => setFocused((current) => (current === target ? null : current));
+    }, [target, setFocused]),
   );
+}
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Subscribe to call lifecycle failures and remote endings.
-  useEffect(() => {
-    // Reads the live state: dismissing notifies listeners re-entrantly, so a
-    // listener's argument can already be stale.
-    const report = () => {
-      const state = voiceMode.getState();
-      if (state.target?.environmentId !== environmentId || state.target.threadId !== threadId) {
-        return;
-      }
-      const notice = resolveVoiceModeNotice(state, m);
-      if (!notice) return;
-      voiceMode.dismiss();
-      Alert.alert(notice.title, notice.message);
-    };
-    report();
-    return voiceMode.subscribe(report);
-  }, [environmentId, threadId, m]);
+export function offerVoiceCall(target: VoiceSessionTarget, m: MessageResolver) {
+  const previous = voiceMode.getState();
+  if (previous.phase !== "idle") return;
+  const start = (background: boolean) => {
+    if (voiceMode.getState() !== previous) return;
+    const { session } = appAtomRegistry.get(voiceInputAtom);
+    if (voiceInputBlocksSubmission(session.getSnapshot().state)) return;
+    startMobileVoice(target, background);
+  };
+  Dialog.alert(
+    m(msg`Start or pick up voice here?`),
+    supportsBackgroundVoice
+      ? m(
+          msg`This ends any call for this session on another device. Background audio keeps your microphone on when you leave the app or lock the screen.`,
+        )
+      : m(msg`This ends any call for this session on another device.`),
+    [
+      { text: m(msg`Cancel`), style: "cancel" },
+      ...(supportsBackgroundVoice
+        ? [{ text: m(msg`Allow background audio`), onPress: () => start(true) }]
+        : []),
+      { text: m(msg`In app only`), onPress: () => start(false) },
+    ],
+    { cancelable: true },
+  );
 }

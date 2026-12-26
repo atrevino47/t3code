@@ -2,8 +2,11 @@ package expo.modules.t3voicetranscription
 
 import android.content.res.Resources
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.functions.Coroutine
+import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import expo.modules.kotlin.modules.ModuleDefinitionBuilder
@@ -24,11 +27,13 @@ class T3VoiceTranscriptionModule : Module() {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val lock = Any()
   private var operation: Pair<Int, Job>? = null
+  private var voiceCall: VoiceCallAudio? = null
   private val recorders = ConcurrentHashMap<String, LiveVoiceRecorder>()
 
   override fun definition() = ModuleDefinition {
     Name("T3VoiceTranscription")
 
+    defineVoiceCall()
     defineDecodeRecording()
 
     AsyncFunction("checkAvailability").Coroutine<Boolean> {
@@ -101,9 +106,43 @@ class T3VoiceTranscriptionModule : Module() {
     }
 
     OnDestroy {
+      Handler(Looper.getMainLooper()).post { voiceCall?.stop() }
       recorders.values.toList().forEach { it.sharedObjectDidRelease() }
       scope.cancel()
     }
+  }
+
+  private fun ModuleDefinitionBuilder.defineVoiceCall() {
+    Events("onVoiceCallEnd")
+    AsyncFunction("startVoiceCall") {
+        id: String,
+        background: Boolean,
+        title: String,
+        end: String,
+        promise: Promise
+      ->
+      val activity = requireNotNull(appContext.currentActivity)
+      check(!activity.isFinishing && !activity.isDestroyed)
+      voiceCall?.stop()
+      val call = VoiceCallAudio(activity.applicationContext, id, background, title, end, promise) {
+        voiceCall = null
+        sendEvent("onVoiceCallEnd", mapOf("id" to id))
+      }
+      voiceCall = call
+      call.start()
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("setVoiceCallTimeout") { id: String, timeoutMs: Int, promise: Promise ->
+      val call = voiceCall
+      if (call != null && call.id == id) call.setTimeout(timeoutMs, promise) else promise.resolve(false)
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("stopVoiceCall") { id: String ->
+      if (voiceCall?.id == id) {
+        voiceCall?.stop()
+        voiceCall = null
+      }
+    }.runOnQueue(Queues.MAIN)
   }
 
   private fun ModuleDefinitionBuilder.defineDecodeRecording() {

@@ -10,12 +10,11 @@ export function createVoiceRecordingPermission(onBackground: () => void) {
     if (state === "background" && !requesting) onBackground();
   });
   return {
-    requestPermission: async () => {
-      if (Platform.OS !== "android") return requestRecordingPermissionsAsync();
-      // Android's permission activity backgrounds the app; resume before preparing Google's model.
-      requesting = true;
+    requestPermission: async (request = requestRecordingPermissionsAsync) => {
+      // Android backgrounds for permission UI. iOS can still be inactive when it answers.
+      requesting = Platform.OS === "android";
       try {
-        const permission = await requestRecordingPermissionsAsync();
+        const permission = await request();
         if (!disposed && AppState.currentState !== "active") {
           await new Promise<void>((resolve) => {
             resume = resolve;

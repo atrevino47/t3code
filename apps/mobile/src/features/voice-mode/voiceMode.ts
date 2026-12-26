@@ -1,22 +1,24 @@
-import { getMessages, msg } from "gt-react-native";
 import {
   VoiceModeController,
   makeVoiceSessionOpener,
   makeVoiceSessionValidator,
-  type VoiceModePhase,
+  type VoiceSessionTarget,
   type VoicePeerConnection,
   type VoiceSessionRuntime,
 } from "@t3tools/client-runtime/voice-mode";
 import * as Effect from "effect/Effect";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { activateKeepAwakeAsync, deactivateKeepAwake } from "expo-keep-awake";
-import { Alert, NativeModules } from "react-native";
+import { getMessages, msg } from "gt-react-native";
+import { requestNotificationPermissionsAsync } from "expo-audio";
+import { NativeModules, Platform } from "react-native";
 import type * as WebRTC from "react-native-webrtc";
 
 import { connectionAtomRuntime } from "../../connection/runtime";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { createVoiceRecordingPermission } from "../voice-input/voiceRecordingPermission";
-import { setVoiceAudioActive } from "./voiceAudio";
+import { isAppActive } from "../../lib/appState";
+import { prepareVoiceAudio, supportsBackgroundVoice } from "./voiceAudio";
 
 /**
  * False on binaries built before react-native-webrtc was added. Importing the
@@ -51,13 +53,30 @@ function createPeerConnection(): VoicePeerConnection {
   return new (loadWebRTC().RTCPeerConnection)() as unknown as VoicePeerConnection;
 }
 
-// Android backgrounds the app while prompting for permission. End real
-// background calls, but allow that prompt to return before opening WebRTC.
-const permission = createVoiceRecordingPermission(() => voiceMode.stop());
+let background = false;
+const permission = createVoiceRecordingPermission(() => {
+  const { phase } = voiceMode.getState();
+  if (!background || phase === "connecting") voiceMode.stop();
+});
 
 export const voiceMode: VoiceModeController = new VoiceModeController({
   validateTarget: makeVoiceSessionValidator(runOnConnectionRuntime),
   requestMicrophonePermission: permission.requestPermission,
+  prepareAudio: async (signal) => {
+    if (!isAppActive()) return voiceMode.stop();
+    if (background && Platform.OS === "android" && Platform.Version >= 33) {
+      const notifications = await permission.requestPermission(requestNotificationPermissionsAsync);
+      if (signal.aborted) return;
+      if (!notifications.granted) {
+        const m = await getMessages();
+        throw new Error(m(msg`Allow notifications for background voice or choose in-app audio.`));
+      }
+    }
+    const route = await prepareVoiceAudio(signal, background, () => voiceMode.stop());
+    if (signal.aborted) return;
+    if (!isAppActive()) return voiceMode.stop();
+    return route;
+  },
   createPeerConnection,
   getMicrophone: () => loadWebRTC().mediaDevices.getUserMedia({ audio: true }),
   // Native WebRTC plays remote audio tracks through its own audio device; there is nothing to attach.
@@ -65,37 +84,21 @@ export const voiceMode: VoiceModeController = new VoiceModeController({
   openSession: makeVoiceSessionOpener(runOnConnectionRuntime),
 });
 
+export function startMobileVoice(target: VoiceSessionTarget, allowBackground: boolean) {
+  if (!voiceModeSupported || !isAppActive() || voiceMode.getState().phase !== "idle") return;
+  background = allowBackground && supportsBackgroundVoice;
+  void voiceMode.start(target);
+}
+
 const KEEP_AWAKE_TAG = "voice-mode";
-let previousPhase: VoiceModePhase = "idle";
-let routedAudio = false;
 let keepAwake: Promise<void> | null = null;
 
 voiceMode.subscribe(({ phase }) => {
-  if (phase === previousPhase) return;
-  previousPhase = phase;
-  if (phase === "active" && !routedAudio) {
-    routedAudio = true;
-    // WebRTC resets iOS routing when its audio unit starts, so route after activation.
-    setVoiceAudioActive(true, (error) => {
-      voiceMode.stop();
-      if (error !== undefined)
-        void getMessages().then((m) =>
-          Alert.alert(
-            m(msg`Voice audio failed`),
-            error instanceof Error ? error.message : m(msg`Could not activate audio.`),
-          ),
-        );
-    }).catch(() => undefined);
-  }
-  if (phase !== "idle" && !keepAwake) {
-    // A hands-free conversation must not auto-lock: backgrounding ends it.
+  if (phase !== "idle" && !background && !keepAwake) {
     keepAwake = activateKeepAwakeAsync(KEEP_AWAKE_TAG).catch(() => undefined);
   }
   if (phase === "idle") {
-    if (routedAudio) {
-      routedAudio = false;
-      setVoiceAudioActive(false).catch(() => undefined);
-    }
+    background = false;
     const activation = keepAwake;
     keepAwake = null;
     // Every conversation shares the tag, so a newer one must keep its lock.

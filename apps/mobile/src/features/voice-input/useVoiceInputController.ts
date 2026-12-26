@@ -7,6 +7,8 @@ import {
 } from "@t3tools/client-runtime/voice-input";
 
 import type { ComposerEditorSelection } from "../../components/ComposerEditor";
+import { useActiveVoiceTarget } from "../voice-mode/useVoiceMode";
+import { voiceMode } from "../voice-mode/voiceMode";
 import { rootNavigationRef } from "../../lib/rootNavigation";
 import { isNewTaskDraftKey } from "../../state/new-task-draft-key";
 import { selectedIssueKeyOf } from "../issues/issueParams";
@@ -32,6 +34,7 @@ export function useVoiceInputController(input: {
   readonly onChangeSelection: (selection: ComposerEditorSelection) => void;
 }) {
   const global = useGlobalVoiceInput();
+  const call = useActiveVoiceTarget();
   const { session } = global;
   const route = useRoute();
   const latestInput = useRef(input);
@@ -59,6 +62,7 @@ export function useVoiceInputController(input: {
     const captured = latestInput.current;
     const { ownerKey } = captured;
     if (
+      voiceMode.getState().phase !== "idle" ||
       !mounted.current ||
       !ownerKey ||
       ownerKey !== input.ownerKey ||
@@ -129,7 +133,7 @@ export function useVoiceInputController(input: {
   const sendPending =
     global.pendingSendOwnerKey !== null && global.pendingSendOwnerKey === input.ownerKey;
   const isAvailable =
-    isBusy || ((global.isAvailable || !!input.recordingHandler) && !global.isBusy);
+    isBusy || (call === null && (global.isAvailable || !!input.recordingHandler) && !global.isBusy);
   const micVisible =
     isAvailable && !isBusy && input.ownerKey !== null && !input.hidden && !input.recordingHandler;
   const prewarmConnection = useAtomValue(voicePrewarmConnectionAtom);

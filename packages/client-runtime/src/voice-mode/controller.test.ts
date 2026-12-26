@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   appendVoiceCaption,
@@ -57,8 +57,8 @@ function makeFakePlatform(options: { readonly denyMicrophone?: boolean } = {}) {
     addEventListener: (type: string, listener: (event: never) => void) =>
       void listeners.set(type, listener),
     close: () => void (peer.closed = true),
-    connect: () => {
-      peer.connectionState = "connected";
+    connect: (state = "connected") => {
+      peer.connectionState = state;
       listeners.get("connectionstatechange")?.({} as never);
     },
   };
@@ -154,6 +154,28 @@ describe("VoiceModeController", () => {
     expect(fake.sessions).toHaveLength(0);
   });
 
+  it("cancels native audio preparation before a late service start can open the mic", async () => {
+    const fake = makeFakePlatform();
+    const preparing = Promise.withResolvers<AbortSignal>();
+    const ready = Promise.withResolvers<void>();
+    const capture = vi.fn(fake.platform.getMicrophone);
+    const controller = new VoiceModeController({
+      ...fake.platform,
+      prepareAudio: (signal) => {
+        preparing.resolve(signal);
+        return ready.promise;
+      },
+      getMicrophone: capture,
+    });
+    const starting = controller.start(target);
+    const signal = await preparing.promise;
+    controller.stop();
+    ready.resolve();
+    await starting;
+    expect(capture).not.toHaveBeenCalled();
+    expect(signal.aborted).toBe(true);
+  });
+
   it("releases microphone capture that resolves after the user stops", async () => {
     const fake = makeFakePlatform();
     const requested = Promise.withResolvers<void>();
@@ -208,6 +230,87 @@ describe("VoiceModeController", () => {
     peer.connect();
     expect(controller.getState().phase).toBe("active");
     controller.stop();
+  });
+
+  it("recovers a brief network drop on the same muted call, then bounds a sustained outage", async () => {
+    vi.useFakeTimers();
+    try {
+      const { controller, peer, session, track, sessions } = await startConversation();
+      session.handlers.onEvent({ type: "started" });
+      peer.connect();
+      controller.toggleMuted();
+      peer.connect("disconnected");
+      expect(controller.getState()).toMatchObject({ phase: "reconnecting", target, muted: true });
+      vi.advanceTimersByTime(3_000);
+      peer.connect();
+      vi.advanceTimersByTime(60_000);
+      expect(controller.getState()).toMatchObject({ phase: "active", target, muted: true });
+      expect(track.enabled).toBe(false);
+      expect(track.stopped).toBe(false);
+      peer.connect("disconnected");
+      vi.advanceTimersByTime(60_000);
+      expect(controller.getState()).toMatchObject({
+        phase: "idle",
+        error: "Voice connection was lost.",
+      });
+      expect(track.stopped).toBe(true);
+      expect(session.cancelled).toBe(true);
+      expect(sessions).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("uses a native deadline while locked and ignores a late deadline from a recovered drop", async () => {
+    vi.useFakeTimers();
+    try {
+      const fake = makeFakePlatform();
+      const deadlines: Array<() => void> = [];
+      const controller = new VoiceModeController({
+        ...fake.platform,
+        prepareAudio: async () => ({
+          onReconnecting: (_delay, expire) => deadlines.push(expire),
+        }),
+      });
+      await controller.start(target);
+      fake.sessions[0]!.handlers.onEvent({ type: "started" });
+      fake.peer.connect();
+      fake.peer.connect("disconnected");
+      fake.peer.connect();
+      fake.peer.connect("disconnected");
+      deadlines[0]!();
+      expect(controller.getState().phase).toBe("reconnecting");
+      deadlines[1]!();
+      expect(controller.getState()).toMatchObject({
+        phase: "idle",
+        error: "Voice connection was lost.",
+      });
+      expect(fake.track.stopped).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never takes back a replaced call, even if the old peer reconnects", async () => {
+    vi.useFakeTimers();
+    try {
+      const { controller, peer, session, track, sessions } = await startConversation();
+      session.handlers.onEvent({ type: "started" });
+      peer.connect();
+      peer.connect("disconnected");
+      session.handlers.onEvent({ type: "closed", reason: "replaced" });
+      peer.connect();
+      vi.advanceTimersByTime(60_000);
+      expect(track.stopped).toBe(true);
+      expect(sessions).toHaveLength(1);
+      expect(controller.getState()).toMatchObject({
+        phase: "idle",
+        endedReason: "replaced",
+        target,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("releases native capture and ends the call if the microphone disappears", async () => {

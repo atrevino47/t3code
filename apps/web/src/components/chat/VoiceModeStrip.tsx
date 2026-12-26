@@ -100,13 +100,16 @@ export const VoiceModeStrip = memo(function VoiceModeStrip({
 
   if (!isOnThread) return null;
 
-  const status = !isActive
-    ? gt`Connecting…`
-    : speaking
-      ? gt`Speaking`
-      : state.muted
-        ? gt`Muted`
-        : gt`Listening`;
+  const status =
+    state.phase === "reconnecting"
+      ? gt`Reconnecting…`
+      : !isActive
+        ? gt`Connecting…`
+        : speaking
+          ? gt`Speaking`
+          : state.muted
+            ? gt`Muted`
+            : gt`Listening`;
   const captions = state.captions.slice(-VISIBLE_CAPTIONS);
   // Reduced motion keeps the meters still: full while a channel is live, low while muted.
   const staticMicrophoneLevel = prefersReducedMotion && isActive && !state.muted ? 0.4 : 0;

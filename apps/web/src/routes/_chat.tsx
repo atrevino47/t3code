@@ -1,6 +1,8 @@
 import { Outlet, createFileRoute, redirect } from "@tanstack/react-router";
 
 import { ThreadRouteView } from "../components/ThreadRouteView";
+import { GlobalVoiceConversation } from "../components/chat/GlobalVoiceConversation";
+import { voiceMode } from "../voice/voiceMode";
 import { GlobalVoiceInputIndicator } from "../components/chat/GlobalVoiceInputIndicator";
 import { isAppModalPage } from "../components/sidebar/mainAppLocation";
 import { SidebarInset } from "../components/ui/sidebar";
@@ -26,6 +28,9 @@ function ChatRouteLayout() {
       )}
       {modalOpen ? <Outlet /> : null}
       <GlobalVoiceInputIndicator hidden={modalOpen} />
+      <GlobalVoiceConversation
+        shown={shownTarget?.kind === "server" && !modalOpen ? shownTarget.threadRef : null}
+      />
     </>
   );
 }
@@ -44,7 +49,10 @@ export const Route = createFileRoute("/_chat")({
   // Every match carries the whole location's params, so this layout sees the thread route's too.
   onEnter: ({ context, params }) => retainThreadFindForRouteMatch(context.appModalPage, params),
   onStay: ({ context, params }) => retainThreadFindForRouteMatch(context.appModalPage, params),
-  onLeave: () => retainThreadFindForRoute({ modalPage: false, threadRef: null }),
+  onLeave: () => {
+    voiceMode.stop();
+    retainThreadFindForRoute({ modalPage: false, threadRef: null });
+  },
 });
 
 function retainThreadFindForRouteMatch(

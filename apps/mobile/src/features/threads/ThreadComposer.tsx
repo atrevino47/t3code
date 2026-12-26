@@ -160,7 +160,11 @@ import { resolveVoiceComposerPresentation } from "../voice-input/voiceInputPrese
 import type { ExistingThreadSettingsRouteParams } from "./ThreadSettingsSheet";
 import { perfProbe } from "../development/perf-probe-hooks";
 import { ComposerVoiceModeButton, ComposerVoiceStrip } from "../voice-mode/ComposerVoiceMode";
-import { useVoiceModePhase, useVoiceModeThreadLifecycle } from "../voice-mode/useVoiceMode";
+import {
+  offerVoiceCall,
+  useActiveVoiceTarget,
+  useVoiceModePhase,
+} from "../voice-mode/useVoiceMode";
 import { voiceMode, voiceModeSupported } from "../voice-mode/voiceMode";
 import {
   useThreadSettingsSheetPresentation,
@@ -559,7 +563,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   const composerLocked = props.interactionLocked === true || queuedEdit?.saving === true;
   const voiceTarget = { environmentId: props.environmentId, threadId: props.selectedThread.id };
   const voicePhase = useVoiceModePhase(voiceTarget);
-  useVoiceModeThreadLifecycle(voiceTarget);
+  const activeVoiceTarget = useActiveVoiceTarget();
   // Dictation and a voice conversation both need the microphone.
   const voiceConversationLive = voicePhase !== "idle";
   const voiceInput = useVoiceInputController({
@@ -650,13 +654,17 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   // run creates. An optimistic pending thread already has a message timestamp.
   const canToggleVoiceConversation =
     voiceConversationLive ||
-    (props.connectionState === "connected" &&
+    (activeVoiceTarget === null &&
+      props.connectionState === "connected" &&
       props.canOperateThread &&
       !composerLocked &&
       props.selectedThread.latestUserMessageAt !== null &&
       props.selectedThread.activeProviderThreadId !== null &&
       !voiceInput.isGloballyBusy);
-  const toggleVoiceConversation = () => voiceMode.toggle(voiceTarget);
+  const toggleVoiceConversation = () => {
+    if (voiceMode.isActiveFor(voiceTarget)) voiceMode.stop();
+    else if (canToggleVoiceConversation) offerVoiceCall(voiceTarget, messages);
+  };
   const voicePresentation = resolveVoiceComposerPresentation(
     voiceInput.state,
     messages,

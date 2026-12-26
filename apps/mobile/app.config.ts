@@ -287,7 +287,7 @@ const config: ExpoConfig = {
       UIViewControllerBasedStatusBarAppearance: true,
       NSPhotoLibraryAddUsageDescription:
         "Allow T3 Code to save images and videos to your photo library.",
-      // System picture in picture needs background audio to start and survive outside the app.
+      // System picture in picture and opt-in WebRTC calls both use the audio background mode.
       UIBackgroundModes: ["audio"],
       ITSAppUsesNonExemptEncryption: false,
       // Capture builds disable multitasking because iPadOS otherwise ignores orientation requests.
@@ -417,6 +417,7 @@ const config: ExpoConfig = {
         microphonePermission,
         recordAudioAndroid: true,
         enableBackgroundPlayback: true,
+        // Dictation stops on background. WebRTC has its own microphone foreground service.
         enableBackgroundRecording: false,
       },
     ],

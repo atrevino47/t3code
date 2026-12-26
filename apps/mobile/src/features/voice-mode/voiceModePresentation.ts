@@ -6,10 +6,11 @@ import {
   type VoiceModeState,
 } from "@t3tools/client-runtime/voice-mode";
 
-export type VoiceStripStatus = "connecting" | "listening" | "speaking" | "muted";
+export type VoiceStripStatus = "connecting" | "reconnecting" | "listening" | "speaking" | "muted";
 
 export const VOICE_STRIP_STATUS_LABEL: Record<VoiceStripStatus, Msg | string> = {
   connecting: msg`Connecting…`,
+  reconnecting: msg`Reconnecting…`,
   listening: msg`Listening`,
   speaking: msg`Speaking`,
   muted: msg`Muted`,
@@ -21,6 +22,7 @@ export function resolveVoiceStripStatus(input: {
   readonly muted: boolean;
   readonly speaking: boolean;
 }): VoiceStripStatus {
+  if (input.phase === "reconnecting") return "reconnecting";
   if (input.phase !== "active") return "connecting";
   if (input.speaking) return "speaking";
   return input.muted ? "muted" : "listening";
