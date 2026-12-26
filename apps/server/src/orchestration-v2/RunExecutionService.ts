@@ -72,6 +72,7 @@ import {
   makeProviderFailureTurnItem,
 } from "@t3tools/provider-core/server/failure";
 import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
+import { projectContext } from "./ProjectContext.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
@@ -854,6 +855,7 @@ export const layer: Layer.Layer<
     const mcpAppModelContext = yield* McpAppModelContext.McpAppModelContext;
     const previewAgentActivity = yield* PreviewAgentActivity.PreviewAgentActivity;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
+    const projectEvidence = yield* projectContext;
     const finalizationObserver = yield* RunFinalizationService.RunFinalizationObserver;
     const turnAnalytics = yield* ProviderUsageAnalytics.ProviderTurnAnalytics;
     const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
@@ -889,6 +891,8 @@ export const layer: Layer.Layer<
 
     const writeFinalRunEvents = Effect.fn("RunExecutionService.writeFinalRunEvents")(
       function* (input: {
+        readonly appThread: OrchestrationV2AppThread;
+        readonly interactive: boolean;
         readonly run: OrchestrationV2Run;
         readonly rootNode: OrchestrationV2ExecutionNode;
         readonly checkpointScope: OrchestrationV2CheckpointScope;
@@ -1280,6 +1284,28 @@ export const layer: Layer.Layer<
         } else {
           yield* eventSink.writeWithEffects(finalization);
         }
+        // Checkpoint only a committed outcome. A failed ownership check or
+        // dropped provider attempt must never become a project memory.
+        if (input.terminal.promptDropped !== true) {
+          yield* projectEvidence
+            .afterRun({
+              thread: input.appThread,
+              driver: input.providerThread.driver,
+              interactive: input.interactive,
+              providerInstanceId: input.run.providerInstanceId,
+              ordinal: input.run.ordinal,
+              hasPendingAgents: hasOpenSubagentProjection && cascadedSubagentEvents.length === 0,
+              failureClass: input.terminal.failure?.class,
+              nativeThreadId:
+                input.attempt.nativeThreadId ??
+                input.providerThread.nativeThreadRef?.nativeId ??
+                undefined,
+              runId: input.run.id,
+              observedAt: DateTime.formatIso(completedAt),
+              outcome: persistedStatus,
+            })
+            .pipe(Effect.forkIn(scope));
+        }
         yield* turnAnalytics.runSettled({
           runId: input.run.id,
           status: input.terminal.status,
@@ -1328,6 +1354,8 @@ export const layer: Layer.Layer<
           Effect.map(Fiber.join),
         ),
       startRootRun: Effect.fn("RunExecutionService.startRootRun")(function* (input) {
+        const interactive =
+          input.message.createdBy === "user" && input.message.scheduledTaskId === undefined;
         const rootTurnOrigin: ProviderUsageAnalytics.ProviderTurnOrigin = {
           createdBy: input.message.createdBy,
           creationSource: input.message.creationSource,
@@ -1398,6 +1426,8 @@ export const layer: Layer.Layer<
                 cause,
               });
               yield* writeFinalRunEvents({
+                appThread: input.appThread,
+                interactive,
                 run: input.run,
                 rootNode: input.rootNode,
                 checkpointScope: input.checkpointScope,
@@ -1558,6 +1588,8 @@ export const layer: Layer.Layer<
                   ? yield* input.loadDroppedInlineHandoffs()
                   : undefined;
               return yield* writeFinalRunEvents({
+                appThread: input.appThread,
+                interactive,
                 run: input.run,
                 rootNode: input.rootNode,
                 checkpointScope: input.checkpointScope,
@@ -2686,6 +2718,8 @@ export const layer: Layer.Layer<
                   let nextRetryWarningAt = completedAt;
                   const writeFailedRun = (snapshot: typeof abandonedProviderTurn) =>
                     writeFinalRunEvents({
+                      appThread: input.appThread,
+                      interactive,
                       run: input.run,
                       rootNode: input.rootNode,
                       checkpointScope: input.checkpointScope,
@@ -2784,10 +2818,19 @@ export const layer: Layer.Layer<
           (providerEventFiber) =>
             Effect.gen(function* () {
               yield* touchMcpCredential;
-              const appContext = yield* McpAppModelContext.forProvider(
-                mcpAppModelContext,
-                input.run.threadId,
+              const [notes, projectNotes] = yield* Effect.all(
+                [
+                  McpAppModelContext.forProvider(mcpAppModelContext, input.run.threadId),
+                  projectEvidence.forThread({
+                    thread: input.appThread,
+                    interactive,
+                    providerInstanceId: input.run.providerInstanceId,
+                    driver: input.session.driver,
+                  }),
+                ],
+                { concurrency: 2 },
               );
+              const appContext = [...notes, ...projectNotes];
               // Ingestion can settle the run during the context read. A failed
               // ownership read fails the start below.
               const shouldStart =
@@ -2912,6 +2955,8 @@ export const layer: Layer.Layer<
                     Ref.get(openRunOwnedSubagents).pipe(
                       Effect.flatMap((openSubagents) =>
                         writeFinalRunEvents({
+                          appThread: input.appThread,
+                          interactive,
                           run: input.run,
                           rootNode: input.rootNode,
                           checkpointScope: input.checkpointScope,
