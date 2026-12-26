@@ -64,6 +64,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { publishActivityAlert } from "../milestones/proactiveAlerts.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Metrics from "../observability/Metrics.ts";
@@ -585,6 +586,20 @@ export const layer = Layer.effect(
     const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
     const serviceScope = yield* Effect.scope;
+    const since = yield* DateTime.now;
+    const alertFailure = Effect.fn("ScheduledTaskService.alertFailure")(
+      function* (threadId: ThreadId, projectId: ProjectId, held = false) {
+        const shell = yield* threadManagement.getThreadShell(threadId);
+        if (shell?.projectId !== projectId) return;
+        publishActivityAlert(
+          shell,
+          held ? "scheduledHold" : "scheduledFailure",
+          yield* Clock.currentTimeMillis,
+        );
+      },
+      // A disconnected call must never turn a recorded outcome into a scheduling failure.
+      Effect.ignoreCause(),
+    );
     // Every outcome write names its own run, so a newer run's watch replaces the task's last one.
     // A steering task would otherwise leave one watch per occurrence on a turn that never ends.
     const outcomeWatches = yield* FiberMap.make<ScheduledTaskId>();
@@ -1378,6 +1393,14 @@ export const layer = Layer.effect(
           RETURNING task_id
         `;
         if (updated.length > 0 || (yield* markQueued(false))) yield* notifyChanged;
+        if (
+          updated.length > 0 &&
+          (run.status === "failed" || undelivered) &&
+          run.completedAt !== null &&
+          DateTime.isGreaterThanOrEqualTo(run.completedAt, since)
+        ) {
+          yield* alertFailure(threadId, thread.projectId);
+        }
         // Usage-limit recovery continues the thread in a new run; keep following until it settles.
         if (run.status === "failed" && !undelivered && failure?.class === "usage_limit") {
           const waitFromSequence = yield* threadManagement.getThreadEventSequence(threadId);
@@ -1888,6 +1911,15 @@ export const layer = Layer.effect(
             ),
           );
         if (written) yield* notifyChanged;
+        if (
+          written &&
+          !runSucceeded &&
+          boundThreadId !== null &&
+          recorded.threadId === boundThreadId &&
+          active.lastRunStatus !== "failed"
+        ) {
+          yield* alertFailure(boundThreadId, active.projectId);
+        }
         if (written && threadId !== null) {
           yield* watchRunOutcome(active.id, startedAtIso, threadId, messageId);
         }
@@ -1966,13 +1998,26 @@ export const layer = Layer.effect(
           AND next_run_at IS ${task.nextRunAt}
           AND last_run_at IS ${task.lastRunAt}
           AND updated_at = ${task.updatedAt}
-        RETURNING task_id
+        RETURNING last_run_status, last_run_error
       `.pipe(
         Effect.mapError((cause) =>
           taskError("Could not reschedule missed schedule task run.", { taskId: task.id, cause }),
         ),
       );
       if (updated.length > 0) yield* notifyChanged;
+      if (
+        task.threadId !== null &&
+        runError !== undefined &&
+        task.lastRunError !== runError &&
+        updated[0]?.last_run_status === "failed" &&
+        updated[0].last_run_error === runError
+      ) {
+        yield* alertFailure(
+          ThreadId.make(task.threadId),
+          task.projectId,
+          runError === HELD_OCCURRENCE_ERROR,
+        );
+      }
     });
 
     const slotCorrections = makeSlotCorrections();

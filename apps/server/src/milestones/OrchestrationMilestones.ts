@@ -10,6 +10,8 @@ import type {
   OrchestrationV2DomainEvent,
   OrchestrationV2RuntimeRequest,
 } from "@t3tools/contracts/orchestrationV2";
+import { subagentUserWait } from "@t3tools/shared/agentAwareness";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -21,6 +23,7 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as MilestoneHub from "./MilestoneHub.ts";
+import { makeActivityAlerts, publishActivityAlert } from "./proactiveAlerts.ts";
 
 const inputKind = (kind: OrchestrationV2RuntimeRequest["kind"]): MilestoneInputKind | null => {
   switch (kind) {
@@ -52,6 +55,7 @@ const make = Effect.gen(function* () {
   const hub = yield* MilestoneHub.MilestoneHub;
   // A record updated again after a restart is not news unless its change is from after it.
   const since = yield* DateTime.now;
+  const activityAlert = makeActivityAlerts(since);
   const isNew = (at: DateTime.Utc | string) =>
     DateTime.isGreaterThanOrEqualTo(typeof at === "string" ? DateTime.makeUnsafe(at) : at, since);
   /** Each thread's waiting guest messages, so a resolution is told once and a closed link is seen. */
@@ -187,6 +191,8 @@ const make = Effect.gen(function* () {
           }
           break;
         }
+        case "turn-item.updated":
+          break;
         case "thread.guest-share-updated":
           out.push(...guestMilestones(event.payload, event.occurredAt));
           break;
@@ -222,7 +228,38 @@ const make = Effect.gen(function* () {
         default:
           return;
       }
-      yield* Effect.forEach(out, hub.publish, { discard: true });
+      if (out.length > 0) yield* Effect.forEach(out, hub.publish, { discard: true });
+      const alert = activityAlert(event, out[0]);
+      if (alert === undefined) return;
+      let threadId = event.threadId;
+      if (alert === "delegatedApproval" || alert === "delegatedInput") {
+        const child = yield* projections.getThreadShell(threadId);
+        if (
+          child === null ||
+          child.archivedAt !== null ||
+          child.deletedAt !== null ||
+          child.lineage.relationshipToParent !== "subagent" ||
+          child.lineage.parentThreadId === null ||
+          subagentUserWait(child)?.id !== event.payload.id
+        )
+          return;
+        threadId = child.lineage.parentThreadId;
+      }
+      if (
+        event.type === "run.updated" &&
+        event.payload.status === "failed" &&
+        (yield* projections.getRunMessage(threadId, event.payload.id))?.scheduledTaskId !==
+          undefined
+      )
+        return;
+      const shell = yield* projections.getThreadShell(threadId);
+      if (
+        event.type === "run.updated" &&
+        shell?.latestRunId === event.payload.id &&
+        (shell.latestRunStopRequested || shell.latestRunQuiet)
+      )
+        return;
+      publishActivityAlert(shell, alert, yield* Clock.currentTimeMillis);
     },
     (effect, event) =>
       effect.pipe(

@@ -44,6 +44,7 @@ import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { subscribeVoiceNotices } from "../provider/voiceNotices.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
 
@@ -809,6 +810,13 @@ it.effect.each([
     const sql = yield* SqlClient.SqlClient;
     const projectId = ProjectId.make("project:test");
     const threadId = ThreadId.make("thread:quota");
+    const notices: string[] = [];
+    const alerted = yield* Deferred.make<void>();
+    const unsubscribe = subscribeVoiceNotices(threadId, (text) => {
+      notices.push(text);
+      Deferred.doneUnsafe(alerted, Effect.void);
+    });
+    yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
     const modelSelection = {
       instanceId: ProviderInstanceId.make("codex"),
       model: "gpt-5.4",
@@ -1043,6 +1051,11 @@ it.effect.each([
         ),
       );
       assert.equal(finalTask?.lastRunError, outcome.error);
+      if (outcome.status === "failed") yield* Deferred.await(alerted);
+      assert.deepStrictEqual(
+        notices,
+        outcome.status === "failed" ? ["A scheduled task failed."] : [],
+      );
       assert.equal(finalTask?.runCount, 1);
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),

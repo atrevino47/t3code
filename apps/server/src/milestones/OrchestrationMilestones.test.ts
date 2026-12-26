@@ -6,15 +6,20 @@ import {
   GuestMessageId,
   GuestShareId,
   MessageId,
+  NodeId,
+  RunId,
   ProjectId,
+  ProviderSessionId,
   RuntimeRequestId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import type { ThreadGuestMessage } from "@t3tools/contracts/guestShare";
 import type {
   OrchestrationV2AppThread,
   OrchestrationV2DomainEvent,
   OrchestrationV2Run,
+  OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
@@ -29,6 +34,15 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import {
+  makeRun,
+  makeThread,
+  makeTurnItem,
+  runEvent,
+  threadCreatedEvent,
+  turnItemUpdatedEvent,
+} from "../../testkit/PersistenceFixtures.ts";
+import { subscribeVoiceNotices } from "../provider/voiceNotices.ts";
 import * as MilestoneHub from "./MilestoneHub.ts";
 import * as OrchestrationMilestones from "./OrchestrationMilestones.ts";
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
@@ -317,4 +331,173 @@ it.effect("tells each thread transition once, with its lineage", () =>
       childThreadId,
     );
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "speaks only new actionable activity in the owning call, without reading private content",
+  () =>
+    Effect.gen(function* () {
+      const feeder = yield* OrchestrationMilestones.OrchestrationMilestones;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+      const owner = ThreadId.make("thread:owner");
+      const other = ThreadId.make("thread:other");
+      const child = ThreadId.make("thread:child");
+      const alerts: Array<[ThreadId, string]> = [];
+      for (const id of [owner, other, child]) {
+        const thread = makeThread(
+          id,
+          now,
+          id === child
+            ? {
+                lineage: {
+                  parentThreadId: owner,
+                  relationshipToParent: "subagent",
+                  rootThreadId: owner,
+                },
+              }
+            : {},
+        );
+        yield* projections.apply(threadCreatedEvent(`create:${id}`, thread));
+        const unsubscribe = subscribeVoiceNotices(id, (text) => alerts.push([id, text]));
+        yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
+      }
+      const childRun = makeRun(child, RunId.make("run:child"), now, { status: "running" });
+      yield* projections.apply(runEvent("child:start", "run.created", childRun));
+      const approval = {
+        id: EventId.make("child:approval"),
+        threadId: child,
+        occurredAt: now,
+        type: "runtime-request.updated",
+        payload: {
+          id: RuntimeRequestId.make("request:child"),
+          nodeId: NodeId.make("node:child"),
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "command",
+          status: "pending",
+          responseCapability: {
+            type: "live",
+            providerSessionId: ProviderSessionId.make("session:child"),
+          },
+          createdAt: now,
+          resolvedAt: null,
+        },
+      } satisfies OrchestrationV2DomainEvent;
+      yield* projections.apply(approval);
+      yield* feeder.handle(approval);
+      yield* feeder.handle(approval);
+      const item = (payload: OrchestrationV2TurnItem) =>
+        feeder.handle(turnItemUpdatedEvent(`event:${payload.id}`, payload));
+      yield* projections.apply({
+        ...approval,
+        payload: { ...approval.payload, status: "resolved", resolvedAt: now },
+      });
+      const card = makeTurnItem(child, TurnItemId.make("card"), now, {
+        type: "secret_request",
+        nodeId: approval.payload.nodeId,
+        runId: childRun.id,
+        status: "waiting",
+        completedAt: null,
+        secretStatus: "pending",
+        label: "Private label",
+        reason: "Private reason",
+      });
+      yield* projections.apply(turnItemUpdatedEvent("event:card", card));
+      yield* item(card);
+      yield* item(card);
+      const notification = makeTurnItem(owner, TurnItemId.make("question"), now, {
+        type: "notification",
+        source: { kind: "delegated_task", taskIds: [NodeId.make("task")], childThreadId: child },
+        outcome: "updated",
+        summary: "Private question",
+        detail: "Private task output",
+      });
+      yield* item(notification);
+      yield* item(notification);
+      yield* item({ ...notification, id: TurnItemId.make("failed"), outcome: "failed" });
+      yield* item({ ...notification, id: TurnItemId.make("cancelled"), outcome: "cancelled" });
+      yield* item({ ...notification, id: TurnItemId.make("done"), outcome: "completed" });
+      yield* item({
+        ...notification,
+        id: TurnItemId.make("old"),
+        completedAt: DateTime.subtract(now, { days: 1 }),
+      });
+      yield* item({
+        ...notification,
+        id: TurnItemId.make("native-progress"),
+        source: { kind: "subagent" },
+      });
+      yield* item({ ...notification, id: TurnItemId.make("pending"), status: "pending" });
+      yield* item({ ...notification, id: TurnItemId.make("child"), threadId: child });
+      const build = makeTurnItem(owner, TurnItemId.make("build"), now, {
+        type: "command_execution",
+        input: "/bin/bash -lc 'pnpm run build --filter private-package'",
+        output: "private build log",
+        runId: RunId.make("run:build"),
+        exitCode: 1,
+      });
+      const end = (id: RunId) =>
+        feeder.handle(runEvent(`end:${id}`, "run.updated", makeRun(owner, id, now)));
+      const voiceRun = makeRun(owner, RunId.make("spoken"), now, {
+        userMessageId: MessageId.make("voice-completed:thread:turn"),
+      });
+      yield* item({ ...build, id: TurnItemId.make("voice-build"), runId: voiceRun.id });
+      yield* feeder.handle(runEvent("voice:done", "run.updated", voiceRun));
+      yield* item(build);
+      yield* item({ ...build, id: TurnItemId.make("retry"), exitCode: 0 });
+      yield* end(build.runId!);
+      const failedRun = RunId.make("run:failed");
+      yield* item({ ...build, id: TurnItemId.make("failed-build"), runId: failedRun });
+      yield* item({
+        ...build,
+        id: TurnItemId.make("probe"),
+        runId: failedRun,
+        input: 'grep "pnpm run build" log',
+      });
+      yield* end(failedRun);
+      yield* end(failedRun);
+      yield* item({
+        ...notification,
+        id: TurnItemId.make("also-reported"),
+        source: { kind: "command" },
+        sourceRunId: failedRun,
+        outcome: "failed",
+        summary: 'Command "pnpm run build" failed',
+      });
+      yield* item({
+        ...notification,
+        id: TurnItemId.make("background"),
+        source: { kind: "command" },
+        outcome: "failed",
+        summary: 'Command "cargo build --release" failed',
+      });
+      yield* item({
+        ...notification,
+        id: TurnItemId.make("unrelated"),
+        source: { kind: "command" },
+        outcome: "failed",
+        summary: 'Command "grep build" failed',
+      });
+      const snoozed = makeThread(owner, now, {
+        snoozedAt: now,
+        snoozedUntil: DateTime.add(now, { hours: 1 }),
+      });
+      yield* projections.apply({
+        id: EventId.make("event:snooze"),
+        type: "thread.snoozed",
+        threadId: owner,
+        occurredAt: now,
+        payload: snoozed,
+      });
+      yield* item({ ...notification, id: TurnItemId.make("snoozed") });
+      assert.deepStrictEqual(alerts, [
+        [owner, "A delegated task needs your approval."],
+        [owner, "A delegated task needs your input."],
+        [owner, "A delegated task has a question."],
+        [owner, "A delegated task failed."],
+        [owner, "The build failed."],
+        [owner, "The build failed."],
+      ]);
+    }).pipe(Effect.provide(layerTest)),
 );

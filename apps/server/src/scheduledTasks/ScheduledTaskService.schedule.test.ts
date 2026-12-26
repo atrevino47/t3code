@@ -28,6 +28,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { subscribeVoiceNotices } from "../provider/voiceNotices.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import {
   type CapturedTurn,
@@ -55,6 +56,9 @@ it.effect("keeps one queued occurrence of a recurring task while its bound threa
 
     const threadId = ThreadId.make("thread:busy");
     const projectId = ProjectId.make("project-busy-thread");
+    const notices: string[] = [];
+    const unsubscribe = subscribeVoiceNotices(threadId, (text) => notices.push(text));
+    yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
 
     const runDueWork = yield* Ref.make<Effect.Effect<void>>(Effect.void);
     const outcomeDuringLookup = yield* Ref.make(false);
@@ -277,6 +281,10 @@ it.effect("keeps one queued occurrence of a recurring task while its bound threa
       );
       expect(yield* queuedOccurrences).toBe(1);
 
+      yield* TestClock.adjust("61 seconds");
+      yield* runPoll();
+      expect(notices).toEqual(["A scheduled task is held in the queue."]);
+
       // The prior run can finish while the poll is looking up its held occurrence.
       yield* sql`UPDATE scheduled_tasks SET last_run_status = 'succeeded', last_run_error = NULL
         WHERE task_id = ${task.id}`;
@@ -286,6 +294,7 @@ it.effect("keeps one queued occurrence of a recurring task while its bound threa
       const [raced] = (yield* service.list()).tasks;
       expect(raced?.lastRunStatus).toBe("failed");
       expect(raced?.lastRunError).toBe("Provider failed");
+      expect(notices).toHaveLength(1);
       expect(Date.parse(raced?.nextRunAt ?? "")).toBeGreaterThan(
         Date.parse(blocked?.nextRunAt ?? ""),
       );
