@@ -15,13 +15,16 @@ import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 
 import * as McpToolkitSupport from "../../../../testkit/McpToolkitSupport.ts";
+import * as ServerConfig from "../../../config.ts";
 import { OrchestratorRuntimeModeAboveCeilingError } from "../../../orchestration-v2/Orchestrator.ts";
 import * as ProjectStore from "../../../orchestration-v2/ProjectStore.ts";
+import * as ProjectionStore from "../../../orchestration-v2/ProjectionStore.ts";
 import * as ThreadImportService from "../../../orchestration-v2/ThreadImportService.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
 import * as Project from "../../../project/ProjectService.ts";
+import { readProjectBriefForContext } from "../../../project/ProjectBrief.ts";
 import * as DocumentText from "../../../provider/DocumentText.ts";
 import * as ProviderRegistryMock from "../../../provider/testUtils/providerRegistryMock.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
@@ -95,6 +98,16 @@ const clientLaunchHarness = (input: {
   });
   const layerSeed = Layer.effectDiscard(
     Effect.gen(function* () {
+      if (input.callerThread !== undefined) {
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        yield* projections.apply({
+          id: EventId.make("seed:caller"),
+          type: "thread.created",
+          threadId: input.callerThread.id,
+          occurredAt: input.callerThread.createdAt,
+          payload: idleThreadProjection(input.callerThread).thread,
+        });
+      }
       const projectStore = yield* ProjectStore.ProjectStoreV2;
       yield* projectStore.apply({
         sequence: 1,
@@ -1074,4 +1087,105 @@ it.effect("a project read reports the automatic pull that Settings applies", () 
       expect(result.at(-1)?.result).toMatchObject({ id: projectId, autoPull: true });
     }),
   ),
+);
+
+it.effect(
+  "the calling project owns the brief, and a stale edit cannot replace another thread's changes",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { call, built, projectId } = yield* clientLaunchHarness({
+          runtimeModeCeiling: "full-access",
+          callerThread: {
+            ...liveThreadShell(ThreadId.make("thread:writer")),
+            projectId: ProjectId.make("project:client-target"),
+            title: "Private thread title",
+          },
+          launched: [],
+        });
+        const before = yield* call("t3_project_brief_read", {});
+        expect(before.at(-1)?.result).toMatchObject({ revision: 0, tasks: [] });
+        const tasks = [{ title: "Check the migration", owner: "Lee", status: "blocked" as const }];
+        const saved = yield* call("t3_project_brief_update", {
+          expectedRevision: 0,
+          tasks,
+          files: ["src/migration.ts"],
+          blockers: ["Waiting on a fixture"],
+        });
+        expect(saved.at(-1)?.result).toMatchObject({ revision: 1, tasks });
+        const stale = yield* call("t3_project_brief_update", { expectedRevision: 0, tasks: [] });
+        expect(stale.at(-1)?.result).toMatchObject({
+          code: "invalid_request",
+          message: expect.stringMatching(/revision/i),
+        });
+        const cleared = yield* call("t3_project_brief_update", {
+          expectedRevision: 1,
+          blockers: [],
+        });
+        expect(cleared.at(-1)?.result).toMatchObject({ revision: 2, tasks, blockers: [] });
+        const read = yield* call("t3_project_brief_read", {});
+        expect(read.at(-1)?.result).toEqual(cleared.at(-1)?.result);
+        const { stateDir } = yield* ServerConfig.ServerConfig.pipe(Effect.provideContext(built));
+        const context = yield* readProjectBriefForContext(stateDir, projectId);
+        expect(context).toContain("Check the migration");
+        expect(context).not.toContain("Private thread title");
+      }),
+    ),
+);
+
+it.effect(
+  "the project brief excludes outside, linked and scratch callers and stays read-only in plan mode",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const callerThread = {
+          ...liveThreadShell(ThreadId.make("thread:reader"), { interactionMode: "plan" }),
+          projectId: ProjectId.make("project:client-target"),
+        };
+        const update = { expectedRevision: 0, decisions: ["Use SQLite"] };
+        const outside = yield* clientLaunchHarness({
+          runtimeModeCeiling: "full-access",
+          launched: [],
+        });
+        for (const response of [
+          yield* outside.call("t3_project_brief_read", {}),
+          yield* outside.call("t3_project_brief_update", update),
+        ])
+          expect(response.at(-1)?.result).toMatchObject({ code: "thread_credential_required" });
+        for (const scratch of [true, false]) {
+          const restricted = yield* clientLaunchHarness({
+            runtimeModeCeiling: "full-access",
+            launched: [],
+            callerThread: {
+              ...callerThread,
+              interactionMode: "default",
+              ...(scratch
+                ? {}
+                : {
+                    linkOrigin: {
+                      sessionId: "link",
+                      label: "Peer",
+                      access: "full-access" as const,
+                    },
+                  }),
+            },
+            isScratchProject: () => scratch,
+          });
+          for (const response of [
+            yield* restricted.call("t3_project_brief_read", {}),
+            yield* restricted.call("t3_project_brief_update", update),
+          ])
+            expect(response.at(-1)?.result).toMatchObject({ code: "capability_denied" });
+        }
+        const plan = yield* clientLaunchHarness({
+          runtimeModeCeiling: "full-access",
+          launched: [],
+          callerThread,
+        });
+        const refused = yield* plan.call("t3_project_brief_update", update);
+        expect(refused.at(-1)?.result).toMatchObject({ code: "capability_denied" });
+        const read = yield* plan.call("t3_project_brief_read", {});
+        expect(read.at(-1)?.result).toMatchObject({ revision: 0 });
+      }),
+    ),
 );

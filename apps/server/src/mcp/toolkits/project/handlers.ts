@@ -32,6 +32,7 @@ import * as HandoffImport from "../../../peer/handoff/HandoffImport.ts";
 import { resolveTarget } from "../../../pullRequest/pullRequestTarget.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import * as Claims from "../../../orchestration-v2/AttachmentClaims.ts";
+import * as ProjectBrief from "../../../project/ProjectBrief.ts";
 import * as Project from "../../../project/ProjectService.ts";
 import * as ProjectCloneTracker from "../../../project/ProjectCloneTracker.ts";
 import { mutateProjectWithClone } from "../../../project/ProjectMutation.ts";
@@ -60,10 +61,12 @@ import { firstLineTitle } from "../../firstLineTitle.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as SpawnGroup from "../../spawnGroup.ts";
 import {
+  assertLiveCaller,
   launchCommandId,
   loadCaller,
   newCommandId,
   readCaller,
+  readThread,
   resolveProjectId,
   unavailable,
 } from "../../threadAccess.ts";
@@ -198,6 +201,57 @@ const defaultWorktreeStrategy = Effect.fn("mcp.defaultWorktreeStrategy")(functio
   if (branch.length === 0) return yield* unreadable;
   return { type: "worktree" as const, baseRef: branch };
 });
+
+const briefProject = Effect.fn("mcp.briefProject")(function* () {
+  const scope = yield* McpInvocationContext.McpInvocationContext;
+  yield* McpInvocationContext.requireThreadScope(scope, "The project brief");
+  const context = yield* readThread();
+  yield* assertLiveCaller(context);
+  const { thread } = context.projection;
+  if (
+    thread.guestShare != null ||
+    thread.linkOrigin != null ||
+    thread.delegatedFrom != null ||
+    thread.projectId !== context.caller?.projectId
+  ) {
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message:
+        "The project brief is available only to local project threads without guest sharing.",
+    });
+  }
+  const id = thread.projectId;
+  const projects = yield* Project.ProjectService;
+  const folders = yield* ManagedProjectFolders.ManagedProjectFolders;
+  const project = yield* projects.getById(id).pipe(Effect.mapError(unavailable));
+  if (
+    Option.isNone(project) ||
+    project.value.deletedAt !== null ||
+    (yield* folders.isScratchProject(id))
+  ) {
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: "A shared brief needs an active project. It is unavailable in No project.",
+    });
+  }
+  return id;
+});
+
+const useBrief = Effect.fn("mcp.useBrief")(function* (
+  input: typeof ProjectBrief.Update.Type | undefined,
+) {
+  const id = yield* briefProject();
+  const briefs = yield* ProjectBrief.ProjectBrief;
+  return yield* (input === undefined ? briefs.read(id) : briefs.update(id, input)).pipe(
+    Effect.mapError(
+      (error) =>
+        new OrchestratorMcpFailure({
+          code: error._tag === "BriefRefused" ? "invalid_request" : "orchestration_error",
+          message: error.message,
+        }),
+    ),
+  );
+}, Effect.provide(ProjectBrief.layer));
 
 const access = Effect.gen(function* () {
   yield* readCaller();
@@ -937,6 +991,8 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           : { ...listed, projects: listed.projects.map(agentProjectRow) },
       ),
   ),
+  t3_project_brief_read: McpToolAccess.readsAsCaller(() => useBrief(undefined)),
+  t3_project_brief_update: McpToolAccess.writesEnvironment((input) => useBrief(input)),
   t3_project_read: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
       const projects = yield* access;
