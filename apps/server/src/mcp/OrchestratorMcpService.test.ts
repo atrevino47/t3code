@@ -36,16 +36,20 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import {
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
+  OrchestratorMcpFailure,
   OrchestratorMcpTarget,
   type OrchestratorMcpCapabilitiesResult,
   type OrchestratorMcpThreadListResult,
 } from "@t3tools/contracts/orchestratorMcp";
+import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
 import type { Project } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ScheduledTask, ScheduledTaskUpsertInput } from "@t3tools/contracts/scheduledTask";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import { derive } from "@t3tools/provider-core/server/IdAllocator";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -56,6 +60,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
@@ -90,11 +95,13 @@ import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import { buildUnavailableProviderSnapshot } from "../provider/unavailableProviderSnapshot.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
@@ -1679,6 +1686,304 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
   const childProjection = makeThreadProjection(childThreadId, {
     thread: { title: "Child" },
   });
+
+  it.effect("only advertises iOS builds when Xcode can resolve the iOS SDK", () =>
+    Effect.gen(function* () {
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      let exit = 1;
+      let checked = 0;
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+        Effect.provide(OrchestratorMcpService.layer),
+        Effect.provideService(HostProcess.Platform, "darwin"),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, {
+          ...spawner,
+          exitCode: () =>
+            Effect.sync(() => {
+              checked++;
+              return ChildProcessSpawner.ExitCode(exit);
+            }),
+        }),
+      );
+      const caller = { ...scope, thread: undefined };
+      assert.isUndefined((yield* service.capabilities(caller)).machineCapabilities);
+      assert.equal(checked, 0);
+      const probe = service.capabilities(caller, { includeMachine: true });
+      assert.deepEqual((yield* probe).machineCapabilities, ["macos"]);
+      exit = 0;
+      assert.deepEqual((yield* probe).machineCapabilities, ["macos", "ios-build"]);
+    }),
+  );
+
+  it.effect(
+    "delegates once to the first eligible machine without sending the task to other peers",
+    () =>
+      Effect.gen(function* () {
+        const link = (name: string, overrides: Partial<PeerLinkSummary> = {}): PeerLinkSummary => ({
+          environmentId: EnvironmentId.make(name),
+          label: name,
+          urls: [],
+          status: "reachable",
+          access: "full-access",
+          linkedAt: EPOCH,
+          expiresAt: DateTime.makeUnsafe("2099-01-01T00:00:00Z"),
+          lastReachedAt: null,
+          lastError: null,
+          ...overrides,
+        });
+        const mac = link("mac-a");
+        const other = link("mac-b");
+        const bareMac = link("bare-mac");
+        const links = [
+          other,
+          mac,
+          bareMac,
+          link("a-read-only", { access: "read-only" }),
+          link("b-expired", { status: "expired" }),
+          link("c-offline", { status: "unreachable" }),
+          link("d-supervised", { access: "approval-required" }),
+          link("e-old"),
+          link("f-disabled"),
+          link("g-no-project"),
+          link("h-unavailable"),
+        ];
+        const identity = {
+          canonicalKey: "example.com/acme/app",
+          locator: {
+            source: "git-remote" as const,
+            remoteName: "origin",
+            remoteUrl: "https://example.com/acme/app.git",
+          },
+        };
+        const remoteProject = makeProject({
+          id: ProjectId.make("project:mac"),
+          workspaceRoot: "/remote/app",
+          repositoryIdentity: identity,
+        });
+        const probes: string[] = [];
+        const launches: string[] = [];
+        const tasks: OrchestrationV2Subagent[] = [];
+        let fenced = false;
+        let lostReply = false;
+        const driver = ProviderDriverKind.make("codex");
+        const peers = PeerMcpClient.PeerMcpClient.of({
+          call: (input) => {
+            const { tool, environmentId } = input;
+            const answer = (value: unknown) =>
+              // oxlint-disable-next-line t3code/no-inline-schema-compile -- each simulated peer call carries its response schema
+              Schema.decodeUnknownEffect(input.success)(value).pipe(Effect.orDie);
+            if (tool === "t3_thread_launch") {
+              launches.push(environmentId);
+              assert.equal(input.arguments.message, "Build the private app");
+              assert.equal(input.arguments.projectId, remoteProject.id);
+              assert.equal(input.arguments.runtimeMode, "auto");
+              if (lostReply) {
+                return Effect.fail(
+                  new OrchestratorMcpFailure({
+                    code: "orchestration_error",
+                    message: "Lost reply",
+                  }),
+                );
+              }
+              return answer({
+                threadId: childThreadId,
+                projectId: remoteProject.id,
+                modelSelection: input.arguments.modelSelection,
+                runId: null,
+                status: "running",
+              });
+            }
+            assert.isUndefined(input.sender);
+            if (tool === "t3_project_list") {
+              assert.deepEqual(input.arguments, { cursor: 0, limit: 100 });
+              return answer({
+                projects: environmentId === "g-no-project" ? [] : [remoteProject],
+                nextCursor: null,
+              });
+            }
+            assert.equal(tool, "orchestrator_capabilities");
+            assert.deepEqual(input.arguments, { includeMachine: true });
+            probes.push(environmentId);
+            if (environmentId === "h-unavailable") {
+              return Effect.fail(
+                new OrchestratorMcpFailure({
+                  code: "orchestration_error",
+                  message: "private peer details",
+                }),
+              );
+            }
+            return answer({
+              parentThreadId: null,
+              inheritedProviderInstanceId: null,
+              inheritedModel: null,
+              interactionMode: "default",
+              runtimeMode: "full-access",
+              ...(environmentId === "e-old"
+                ? {}
+                : {
+                    machineCapabilities:
+                      environmentId === bareMac.environmentId ? ["macos"] : ["macos", "ios-build"],
+                  }),
+              providers: [
+                {
+                  providerInstanceId: codexInstanceId,
+                  driverKind: driver,
+                  displayName: null,
+                  models: [],
+                  canRunChildTask: environmentId !== "f-disabled",
+                  canRunCrossProviderChildTask: true,
+                  constraints: [],
+                },
+              ],
+              features: {
+                appOwnedSubagents: true,
+                asyncPolling: true,
+                cancellation: true,
+                batchThreadCreation: true,
+                threadManagement: true,
+                incrementalThreadRead: true,
+                scheduledTasks: true,
+                maxBatchThreads: 20,
+              },
+            });
+          },
+        });
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const projects = yield* ProjectService.ProjectService;
+        const stored = yield* PeerLinks.PeerLinks;
+        const layer = layerOrchestratorMcp({
+          providers: [providerSnapshot({ instanceId: codexInstanceId, driver, model: "gpt-5.4" })],
+          adapterInstanceIds: [codexInstanceId],
+        }).pipe(
+          Layer.provide(RemoteDelegation.layer.pipe(Layer.provide(PeerForwarding.layer))),
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(HostProcess.Platform, "linux"),
+              Layer.succeed(PeerMcpClient.PeerMcpClient, peers),
+              Layer.succeed(PeerLinks.PeerLinks, {
+                ...stored,
+                list: Effect.succeed(links),
+                get: (id) =>
+                  Effect.succeed(
+                    Option.fromNullishOr(links.find((item) => item.environmentId === id)),
+                  ),
+              }),
+              Layer.succeed(ProjectService.ProjectService, {
+                ...projects,
+                getById: () =>
+                  Effect.succeedSome(makeProject({ id: projectId, workspaceRoot: "/local/app" })),
+              }),
+              Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
+                resolve: () => Effect.succeed(identity),
+              }),
+              Layer.succeed(ThreadManagementService.ThreadManagementService, {
+                ...threads,
+                getThreadRecords: (id) =>
+                  Effect.sync(() =>
+                    id === parentThreadId ? parentProjection(tasks) : childProjection,
+                  ),
+                getThreadShell: (id) =>
+                  Effect.succeed({
+                    ...liveThreadShell(id),
+                    ...(fenced
+                      ? {
+                          linkOrigin: {
+                            sessionId: "link",
+                            label: "Other",
+                            access: "approval-required" as const,
+                          },
+                        }
+                      : {}),
+                  }),
+                getThreadEventSequence: () => Effect.never,
+                dispatch: (command) =>
+                  Effect.sync(() => {
+                    if (
+                      command.type !== "delegated_task.remote.request" &&
+                      command.type !== "delegated_task.request"
+                    ) {
+                      throw new Error("Expected a delegation.");
+                    }
+                    const task = makeSubagent({
+                      id: derive.delegatedTaskNode(command),
+                      threadId: parentThreadId,
+                      prompt: command.task,
+                      ...(command.type === "delegated_task.remote.request"
+                        ? { remoteChild: command.remoteChild }
+                        : { childThreadId }),
+                    });
+                    tasks.push(task);
+                    return {
+                      sequence: tasks.length,
+                      storedEvents: [subagentUpdatedEvent(tasks.length, task)],
+                    };
+                  }),
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const task = "Build the private app";
+          const target = { requires: ["macos", "ios-build"] } as const;
+          const request = { task, target, runtimeMode: "auto", clientRequestId: "build" } as const;
+          assert.equal((yield* service.delegateTask(scope, { task })).childThreadId, childThreadId);
+          assert.equal(
+            (yield* service.delegateTask(scope, { task, target: { requires: ["linux"] } }))
+              .childThreadId,
+            childThreadId,
+          );
+          const pinned = yield* service
+            .delegateTask(scope, {
+              task,
+              target: { ...target, environmentId: scope.environmentId },
+            })
+            .pipe(Effect.flip);
+          assert.include(pinned.message, "pinned local");
+          fenced = true;
+          const refused = yield* service.delegateTask(scope, request).pipe(Effect.flip);
+          assert.equal(refused.code, "capability_denied");
+          fenced = false;
+          assert.deepEqual(probes, []);
+          const denied = yield* service
+            .delegateTask(scope, {
+              ...request,
+              target: { ...target, environmentId: bareMac.environmentId },
+            })
+            .pipe(Effect.flip);
+          assert.include(denied.message, "ios-build");
+          assert.deepEqual(probes.splice(0), [bareMac.environmentId]);
+          assert.deepEqual(launches, []);
+          const selected = yield* service.delegateTask(scope, request);
+          assert.equal(selected.remoteChild?.environmentId, mac.environmentId);
+          assert.deepEqual(probes.splice(0), [
+            "bare-mac",
+            "e-old",
+            "f-disabled",
+            "g-no-project",
+            "h-unavailable",
+            "mac-a",
+          ]);
+          links.splice(0, links.length, other);
+          assert.equal((yield* service.delegateTask(scope, request)).taskId, selected.taskId);
+          const conflicting = yield* service
+            .delegateTask(scope, {
+              ...request,
+              target: { ...target, environmentId: other.environmentId },
+            })
+            .pipe(Effect.flip);
+          assert.equal(conflicting.code, "invalid_request");
+          assert.deepEqual(probes, []);
+          assert.deepEqual(launches, [mac.environmentId]);
+          links.push(mac);
+          lostReply = true;
+          const failed = yield* service
+            .delegateTask(scope, { ...request, clientRequestId: "new-build" })
+            .pipe(Effect.flip);
+          assert.equal(failed.message, "Lost reply");
+          assert.deepEqual(launches, [mac.environmentId, mac.environmentId]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 
   it.effect.each([
     "parent completion",

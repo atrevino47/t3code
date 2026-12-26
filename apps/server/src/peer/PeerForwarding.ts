@@ -79,6 +79,11 @@ export class PeerForwarding extends Context.Service<
     readonly links: (
       scope: Scope,
     ) => Effect.Effect<OrchestratorMcpEnvironmentLinksResult, OrchestratorMcpFailure>;
+    readonly delegationCandidates: (
+      scope: Scope,
+      pinned: EnvironmentId | undefined,
+      runtimeMode: RuntimeMode | undefined,
+    ) => Effect.Effect<ReadonlyArray<EnvironmentId>, OrchestratorMcpFailure>;
   }
 >()("t3/peer/PeerForwarding") {}
 
@@ -193,9 +198,11 @@ const make = Effect.gen(function* () {
     if (typeof args.clientRequestId === "string") {
       args.clientRequestId = yield* scopedRequestId(scope.requestNamespace, args.clientRequestId);
     }
-    // So a message sent there names the thread that sent it, even to a client that cannot reach here.
+    // Discovery can visit peers that won't receive the task. Keep the thread's identity here.
     const sender =
-      caller === undefined
+      caller === undefined ||
+      toolName === "orchestrator_capabilities" ||
+      toolName === "t3_project_list"
         ? undefined
         : {
             environmentId: scope.environmentId,
@@ -264,6 +271,32 @@ const make = Effect.gen(function* () {
   const requireEnabled =
     links.disabled === undefined ? Effect.void : Effect.fail(linkedEnvironmentsOff);
 
+  const delegationCandidates: PeerForwarding["Service"]["delegationCandidates"] = Effect.fn(
+    "PeerForwarding.delegationCandidates",
+  )(function* (scope, pinned, runtimeMode) {
+    yield* forwardingCaller(scope);
+    yield* requireEnabled;
+    // A pinned request mustn't probe any other machine. The authenticated call checks reachability.
+    const candidates =
+      pinned === undefined
+        ? (yield* links.list.pipe(Effect.mapError(linkStorageFailure))).filter(
+            (link) => link.status === "reachable",
+          )
+        : Option.toArray(yield* links.get(pinned).pipe(Effect.mapError(linkStorageFailure)));
+    const now = yield* DateTime.now;
+    return candidates
+      .filter(
+        (link) =>
+          link.environmentId !== scope.environmentId &&
+          DateTime.isGreaterThan(link.expiresAt, now) &&
+          link.access !== "read-only" &&
+          (runtimeMode === undefined ||
+            runtimeModeRank(runtimeMode) <= runtimeModeRank(link.access)),
+      )
+      .map((link) => link.environmentId)
+      .sort();
+  });
+
   // Older peers page some cursorless reads forward; ask for the newest page, as a read here gets.
   const newestPage = (toolName: string, params: unknown) => {
     if (toolName !== "t3_thread_read") return undefined;
@@ -326,6 +359,7 @@ const make = Effect.gen(function* () {
 
   return PeerForwarding.of({
     call,
+    delegationCandidates,
     readThread,
     interruptThread,
     waitForThread,

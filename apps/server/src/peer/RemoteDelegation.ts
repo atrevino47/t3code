@@ -25,6 +25,7 @@ import {
   type OrchestratorMcpThreadTimelineItem,
 } from "@t3tools/contracts/orchestratorMcp";
 import { type ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { isRuntimeModeAbove, type RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -41,6 +42,7 @@ import { withExecutedModelNote } from "@t3tools/provider-core/server/subagentPro
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import { matchesMachine, noMachine } from "../mcp/delegationMachine.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import {
   providerOptionDescriptors,
@@ -86,6 +88,7 @@ export const FollowRetrySchedule = Context.Reference<Schedule.Schedule<unknown>>
 );
 
 type ThreadScope = McpInvocationContext.McpThreadInvocationScope;
+type DelegateTarget = NonNullable<OrchestratorMcpDelegateTaskInput["target"]>;
 
 /** `orchestrator_capabilities` there. Its toolkit imports this module, so it is described here. */
 const RemoteCapabilitiesTool = Tool.make("orchestrator_capabilities", {
@@ -106,11 +109,7 @@ export class RemoteDelegation extends Context.Service<
   {
     readonly delegate: (
       scope: ThreadScope,
-      input: OrchestratorMcpDelegateTaskInput & {
-        readonly target: NonNullable<OrchestratorMcpDelegateTaskInput["target"]> & {
-          readonly environmentId: EnvironmentId;
-        };
-      },
+      input: OrchestratorMcpDelegateTaskInput & { readonly target: DelegateTarget },
     ) => Effect.Effect<{ readonly taskId: NodeId }, OrchestratorMcpFailure>;
     /**
      * A `t3_thread_send` there that started or queued a run on the thread of
@@ -282,6 +281,105 @@ const make = Effect.gen(function* () {
     return chosen.providerInstanceId;
   });
 
+  const selectRemoteTarget = Effect.fn("RemoteDelegation.selectRemoteTarget")(function* (
+    scope: ThreadScope,
+    target: DelegateTarget,
+    parentProjectId: ProjectId,
+    inheritedInstanceId: ProviderInstanceId,
+    runtimeMode: RuntimeMode | undefined,
+  ): Effect.fn.Return<
+    {
+      readonly environmentId: EnvironmentId;
+      readonly instanceId: ProviderInstanceId;
+      readonly projectId: ProjectId | undefined;
+    },
+    OrchestratorMcpFailure
+  > {
+    const { requires, environmentId: pinned } = target;
+    if (requires === undefined) {
+      if (pinned === undefined) {
+        return yield* new OrchestratorMcpFailure({
+          code: "target_required",
+          message: "Remote delegation requires a linked environment or target.requires.",
+        });
+      }
+      const instanceId =
+        target.driverKind === undefined
+          ? (target.providerInstanceId ?? inheritedInstanceId)
+          : yield* resolveRemoteInstance(scope, pinned, {
+              driverKind: target.driverKind,
+              providerInstanceId: target.providerInstanceId,
+              inheritedInstanceId,
+            });
+      return { environmentId: pinned, instanceId, projectId: target.projectId };
+    }
+    if (pinned === undefined && target.projectId !== undefined) {
+      return yield* new OrchestratorMcpFailure({
+        code: "target_required",
+        message:
+          "Project IDs belong to one machine. Pin target.environmentId or omit target.projectId to match this repository.",
+      });
+    }
+    const candidates = yield* forwarding.delegationCandidates(scope, pinned, runtimeMode);
+    let reason =
+      candidates.length === 0
+        ? "No reachable, unexpired link allows delegation at the requested access level."
+        : "No eligible link confirmed all required capabilities. Check the tools and T3 Code version on the destination.";
+    for (const environmentId of candidates) {
+      // Only discovery can skip a failed peer. Once a launch is attempted its outcome may be unknown.
+      const capabilities = yield* forwarding
+        .call(scope, RemoteCapabilitiesTool, environmentId, { includeMachine: true })
+        .pipe(
+          Effect.timeout("10 seconds"),
+          Effect.orElseSucceed(() => undefined),
+        );
+      if (capabilities === undefined || !matchesMachine(requires, capabilities.machineCapabilities))
+        continue;
+      const instances = capabilities.providers.filter(
+        (provider) =>
+          provider.canRunChildTask &&
+          (target.driverKind === undefined || provider.driverKind === target.driverKind) &&
+          (target.providerInstanceId === undefined ||
+            provider.providerInstanceId === target.providerInstanceId) &&
+          (runtimeMode === undefined ||
+            !provider.runtimeModes?.length ||
+            provider.runtimeModes.includes(runtimeMode)),
+      );
+      const instance =
+        instances.find((provider) => provider.providerInstanceId === inheritedInstanceId) ??
+        (target.driverKind !== undefined || target.providerInstanceId !== undefined
+          ? instances[0]
+          : undefined);
+      if (
+        instance === undefined ||
+        (runtimeMode !== undefined && isRuntimeModeAbove(runtimeMode, capabilities.runtimeMode))
+      ) {
+        reason = "A matching machine must also support the requested provider and runtime mode.";
+        continue;
+      }
+      if (instance.providerInstanceId !== inheritedInstanceId && target.model === undefined) {
+        reason = "Pass target.model to run on a different provider instance.";
+        continue;
+      }
+      const projectId = yield* resolveRemoteProject(
+        scope,
+        environmentId,
+        parentProjectId,
+        target.projectId,
+      ).pipe(
+        Effect.timeout("10 seconds"),
+        Effect.orElseSucceed(() => undefined),
+      );
+      if (projectId === undefined) {
+        reason =
+          "No matching machine confirmed a unique project for this repository. Pin target.environmentId and target.projectId to choose one.";
+        continue;
+      }
+      return { environmentId, projectId, instanceId: instance.providerInstanceId };
+    }
+    return yield* noMachine(requires, reason);
+  });
+
   const delegate: RemoteDelegation["Service"]["delegate"] = Effect.fn("RemoteDelegation.delegate")(
     function* (scope, input) {
       const parent = yield* threads
@@ -312,18 +410,30 @@ const make = Effect.gen(function* () {
         });
       }
       const parentNodeId = parentRun.rootNodeId;
-      const { target } = input;
+      // Check the parent before probing any other machine. Omitted modes inherit at the link's ceiling.
+      const runtimeMode =
+        input.runtimeMode === undefined || input.runtimeMode === "inherit"
+          ? undefined
+          : yield* resolveRuntimeMode(parent.thread.runtimeMode, input.runtimeMode);
+      const interactionMode =
+        input.interactionMode === undefined || input.interactionMode === "inherit"
+          ? undefined
+          : yield* resolveInteractionMode(parent.thread.interactionMode, input.interactionMode);
       // The provider and model inherit as they do for a task here. Another
       // provider there has no model to inherit, so the caller names one.
       const inherited = parent.thread.modelSelection;
-      const instanceId =
-        target.driverKind === undefined
-          ? (target.providerInstanceId ?? inherited.instanceId)
-          : yield* resolveRemoteInstance(scope, target.environmentId, {
-              driverKind: target.driverKind,
-              providerInstanceId: target.providerInstanceId,
-              inheritedInstanceId: inherited.instanceId,
-            });
+      const { target } = input;
+      const {
+        environmentId,
+        instanceId,
+        projectId: selectedProject,
+      } = yield* selectRemoteTarget(
+        scope,
+        target,
+        parent.thread.projectId,
+        inherited.instanceId,
+        runtimeMode,
+      );
       const model =
         target.model ?? (instanceId === inherited.instanceId ? inherited.model : undefined);
       if (model === undefined) {
@@ -343,7 +453,7 @@ const make = Effect.gen(function* () {
         target.options ??
         (inheritedOptions === undefined ||
         (parent.thread.runtimeMode === "full-access" &&
-          (yield* links.get(target.environmentId).pipe(
+          (yield* links.get(environmentId).pipe(
             Effect.map((link) => Option.getOrUndefined(link)?.access === "full-access"),
             Effect.orElseSucceed(() => false),
           )))
@@ -356,22 +466,11 @@ const make = Effect.gen(function* () {
                 ),
               ),
             ));
-      // Modes asked for are checked against this thread. Omitted ones are left
-      // to the other side, which inherits this thread's modes capped by the
-      // link's access, so a narrower link still takes the task.
-      const runtimeMode =
-        input.runtimeMode === undefined || input.runtimeMode === "inherit"
-          ? undefined
-          : yield* resolveRuntimeMode(parent.thread.runtimeMode, input.runtimeMode);
-      const interactionMode =
-        input.interactionMode === undefined || input.interactionMode === "inherit"
-          ? undefined
-          : yield* resolveInteractionMode(parent.thread.interactionMode, input.interactionMode);
       const projectId = yield* resolveRemoteProject(
         scope,
-        target.environmentId,
+        environmentId,
         parent.thread.projectId,
-        target.projectId,
+        selectedProject,
       );
       // One key for the launch there and the record here, so a retry finds both.
       // Both are scoped to the provider session, as every key a caller passes is:
@@ -380,7 +479,7 @@ const make = Effect.gen(function* () {
       const task = taskPrompt(input);
       const title = input.title ?? parent.thread.title;
       const launched = yield* forwarding
-        .call(scope, ProjectToolkit.tools.t3_thread_launch, target.environmentId, {
+        .call(scope, ProjectToolkit.tools.t3_thread_launch, environmentId, {
           projectId,
           title,
           modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
@@ -415,7 +514,7 @@ const make = Effect.gen(function* () {
               }),
           ),
         );
-      const link = yield* links.get(target.environmentId).pipe(
+      const link = yield* links.get(environmentId).pipe(
         Effect.map(Option.getOrUndefined),
         Effect.orElseSucceed(() => undefined),
       );
@@ -423,9 +522,9 @@ const make = Effect.gen(function* () {
         `command:mcp:${encodeURIComponent(scope.requestNamespace)}:remote-delegate:${encodeURIComponent(key)}`,
       );
       const remoteChild: OrchestrationV2RemoteTaskChild = {
-        environmentId: target.environmentId,
+        environmentId,
         threadId: launched.threadId,
-        label: link?.label ?? target.environmentId,
+        label: link?.label ?? environmentId,
         title,
         ...(launched.runId === null ? {} : { runId: launched.runId }),
       };

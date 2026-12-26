@@ -110,6 +110,14 @@ Link two T3 Code machines so agents on one can launch, message, delegate to, and
 - **Access boundary**: Agents never get more permissions on the target than the link's access level or their own thread mode. Below Full access, linked agents can only modify threads they started and skip project setup scripts.
 - **Delegation**: Agents can target a linked machine with `delegate_task`, or ask you to link an unlinked machine via an in-thread approval card.
 
+### Delegate by machine capability
+
+Ask your agent to “delegate the iOS build to a Mac with Xcode” or “run the test task on Linux.” With `delegate_task`, the agent can set `target.requires` to `["macos", "ios-build"]` or `["linux"]`. The other supported system is `windows`. A Mac qualifies for `ios-build` when Xcode can find the iOS SDK. Signing credentials and simulator availability are separate.
+
+T3 Code checks the current machine first. If it lacks a requirement, T3 Code checks eligible linked machines in environment ID order. A linked machine must be reachable, allow the task, report all the required capabilities, and have a matching project for this repository. Only the selected machine receives the task. If none qualifies, the agent gets a reason and no task starts.
+
+Set `target.environmentId` to restrict the search to one machine. You can also specify that machine's `target.projectId` when the repository is missing or matches several projects. Without either a machine or a capability request, delegation stays on the current machine.
+
 ### Read a linked machine's threads
 
 Open a delegated task or thread link on a linked machine to follow it live (read-only) in the right panel without pairing your client directly. Click **Connect to interact** to pair and take action (one-click if the link has Full access and you can manage access). Files, images, and HTML renders stay on the remote machine until you connect directly.

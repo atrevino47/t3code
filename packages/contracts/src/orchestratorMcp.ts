@@ -193,12 +193,23 @@ export const OrchestratorMcpTerminalDelegatedTaskStatus = Schema.Literals([
 export type OrchestratorMcpTerminalDelegatedTaskStatus =
   typeof OrchestratorMcpTerminalDelegatedTaskStatus.Type;
 
+const MachineCapability = Schema.Literals(["macos", "linux", "windows", "ios-build"]);
+export type OrchestratorMcpMachineCapability = typeof MachineCapability.Type;
+
+const DelegateTarget = Schema.Struct({
+  ...OrchestratorMcpTarget.fields,
+  requires: Schema.optional(
+    Schema.Array(MachineCapability).check(Schema.isMinLength(1), Schema.isMaxLength(4)).annotate({
+      description:
+        "Require all. Prefer here, then linked machines by environment ID. environmentId pins one. ios-build needs Xcode and the iOS SDK.",
+    }),
+  ),
+});
+
 export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   task: OrchestratorMcpPrompt,
   // Some providers send the whole target object as JSON text.
-  target: Schema.optional(
-    Schema.Union([OrchestratorMcpTarget, Schema.fromJsonString(OrchestratorMcpTarget)]),
-  ),
+  target: Schema.optional(Schema.Union([DelegateTarget, Schema.fromJsonString(DelegateTarget)])),
   title: Schema.optional(OrchestratorMcpTitle),
   role: Schema.optional(OrchestratorMcpTaskRole),
   isolation: Schema.optional(
@@ -821,6 +832,9 @@ export type OrchestratorMcpThreadForceStopInput = typeof OrchestratorMcpThreadFo
 
 export const OrchestratorMcpCapabilitiesInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
+  includeMachine: Schema.optional(
+    Schema.Boolean.annotate({ description: "Include machine capabilities for target.requires." }),
+  ),
   search: Schema.optional(
     TrimmedNonEmptyString.check(Schema.isMaxLength(200)).annotate({
       description: "Match model ids and labels. Replaces the short list.",
@@ -1000,6 +1014,7 @@ export type OrchestratorMcpEnvironmentLinksResult =
   typeof OrchestratorMcpEnvironmentLinksResult.Type;
 
 export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
+  machineCapabilities: Schema.optional(Schema.Array(Schema.String)),
   parentThreadId: Schema.NullOr(ThreadId),
   inheritedProviderInstanceId: Schema.NullOr(ProviderInstanceId),
   inheritedModel: Schema.NullOr(Schema.String),

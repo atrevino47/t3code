@@ -93,6 +93,8 @@ import {
   type ServerSettings as ServerSettingsValues,
 } from "@t3tools/contracts/settings";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
+import { derive } from "@t3tools/provider-core/server/IdAllocator";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import {
   getProviderOptionCurrentValue,
   selectableProviderOptionChoices,
@@ -120,6 +122,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -197,6 +200,7 @@ import { WITHHELD, withoutWebhookUrlToken } from "../scheduledTasks/webhookUrlTo
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import { makeMachineCapabilities, matchesMachine, noMachine } from "./delegationMachine.ts";
 
 const DEFAULT_SECRET_REQUEST_TIMEOUT_MS = 10 * 60 * 1_000;
 const MAX_SECRET_REQUEST_TIMEOUT_MS = 60 * 60 * 1_000;
@@ -1786,6 +1790,8 @@ const make = Effect.gen(function* () {
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
+  const machineCapabilities = yield* makeMachineCapabilities;
+  const delegationLocks = yield* KeyedLock.make<CommandId>();
 
   const requireProject = (projectId: ProjectId) =>
     projects.getById(projectId).pipe(
@@ -2970,6 +2976,90 @@ const make = Effect.gen(function* () {
     return task;
   });
 
+  const routeDelegation = (
+    here: (
+      scope: McpThreadInvocationScope,
+      input: OrchestratorMcpDelegateTaskInput,
+      title: string | undefined,
+    ) => Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure>,
+  ): OrchestratorMcpServiceShape["delegateTask"] =>
+    Effect.fn("OrchestratorMcpService.delegateTask")(
+      function* (callerScope, input) {
+        yield* requireCapability(callerScope);
+        const scope = yield* requireThreadScope(callerScope, "delegate_task");
+        const title = firstLineTitle(input.title);
+        const { target, clientRequestId: key } = input;
+        if (target === undefined) return yield* here(scope, input, title);
+
+        // A retry still belongs to the original task even when the available machines changed.
+        if (target.requires !== undefined && key !== undefined) {
+          const ids = ["delegate-task", "remote-delegate"].map((operation) =>
+            derive.delegatedTaskNode({
+              commandId: stableCommandId({ scope, requestKey: key, operation }),
+            }),
+          );
+          const existing = (yield* loadTasks(scope.thread.threadId, ids)).find((task) =>
+            ids.includes(task.id),
+          );
+          if (existing !== undefined) {
+            const original = existing.remoteChild?.environmentId ?? scope.environmentId;
+            if (
+              existing.prompt !== taskPrompt(input) ||
+              (target.environmentId !== undefined && target.environmentId !== original)
+            ) {
+              return yield* failure(
+                "invalid_request",
+                "This clientRequestId already belongs to a different task or machine.",
+              );
+            }
+            return yield* input.mode === "wait"
+              ? awaitTask(
+                  scope,
+                  existing.id,
+                  existing.remoteChild === undefined ? key : existing.id,
+                  input.timeoutMs,
+                )
+              : readTask(scope, existing.id, false, true);
+          }
+        }
+        if (PeerForwarding.remoteTarget(scope, target.environmentId) === undefined) {
+          const { requires } = target;
+          if (
+            requires === undefined ||
+            matchesMachine(requires, yield* machineCapabilities(requires.includes("ios-build")))
+          ) {
+            return yield* here(scope, input, title);
+          }
+          if (target.environmentId !== undefined) {
+            return yield* noMachine(
+              requires,
+              "The pinned local machine does not meet all requirements.",
+            );
+          }
+        }
+        // The task's child runs as an ordinary thread there; this thread keeps the task.
+        const { taskId } = yield* remoteDelegation.delegate(scope, {
+          ...input,
+          ...(title === undefined ? {} : { title }),
+          target,
+        });
+        return yield* input.mode === "wait"
+          ? awaitTask(scope, taskId, taskId, input.timeoutMs)
+          : readTask(scope, taskId, false, true);
+      },
+      (effect, scope, input) =>
+        input.target?.requires === undefined || input.clientRequestId === undefined
+          ? effect
+          : delegationLocks.withLock(
+              stableCommandId({
+                scope,
+                requestKey: input.clientRequestId,
+                operation: "delegate-task",
+              }),
+              effect,
+            ),
+    );
+
   return OrchestratorMcpService.of({
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
       const { parent, limits } = yield* loadCaller(scope, ["runs"]);
@@ -3465,6 +3555,9 @@ const make = Effect.gen(function* () {
         .split(/\s+/)
         .filter(Boolean);
       return {
+        ...(input.includeMachine === true
+          ? { machineCapabilities: yield* machineCapabilities(true) }
+          : {}),
         parentThreadId: parent?.thread.id ?? null,
         inheritedProviderInstanceId: inherited?.instanceId ?? null,
         inheritedModel: inherited?.model ?? null,
@@ -3536,26 +3629,8 @@ const make = Effect.gen(function* () {
         },
       };
     }),
-    delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, input) {
-      const title = firstLineTitle(input.title);
-      const environmentId =
-        input.target === undefined
-          ? undefined
-          : PeerForwarding.remoteTarget(callerScope, input.target.environmentId);
-      if (input.target !== undefined && environmentId !== undefined) {
-        yield* requireCapability(callerScope);
-        const scope = yield* requireThreadScope(callerScope, "delegate_task");
-        // The task's child runs as an ordinary thread there; this thread keeps the task.
-        const { taskId } = yield* remoteDelegation.delegate(scope, {
-          ...input,
-          ...(title === undefined ? {} : { title }),
-          target: { ...input.target, environmentId },
-        });
-        return yield* input.mode === "wait"
-          ? awaitTask(scope, taskId, taskId, input.timeoutMs)
-          : readTask(scope, taskId, false, true);
-      }
-      const { scope, parent } = yield* loadThreadCaller(callerScope, "delegate_task");
+    delegateTask: routeDelegation(function* (scope, input, title) {
+      const parent = yield* loadCallerRecords(scope.thread.threadId, ["runs"]);
       if (
         input.target?.projectId !== undefined &&
         input.target.projectId !== parent.thread.projectId
@@ -4882,4 +4957,5 @@ export const layer: Layer.Layer<
   | SecretRequests.SecretRequests
   | ServerSettings.ServerSettingsService
   | RemoteDelegation.RemoteDelegation
+  | ChildProcessSpawner.ChildProcessSpawner
 > = Layer.effect(OrchestratorMcpService, make);
