@@ -175,3 +175,29 @@ vp run eas:android:dev
 vp run eas:android:preview:dev
 vp run eas:android:preview
 ```
+
+## Apple Watch companion
+
+Set `T3CODE_APPLE_WATCH=1` before prebuilding iOS to embed the SwiftUI watch app and its WidgetKit complication. Use Xcode 26 or later with the watchOS SDK. Normal builds leave the watch targets and the phone activation flag out. A JavaScript update cannot add a watch app to an existing install.
+
+For local development on a Mac, install the workspace dependencies first. From `apps/mobile`, replace the sample identifier with one you control. The prebuild regenerates the native iOS project, so keep native edits in the source modules and plugins.
+
+```sh
+export T3CODE_APPLE_WATCH=1
+export APP_VARIANT=development
+export T3CODE_IOS_PERSONAL_TEAM=1
+export T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID=com.example.t3code.dev
+vp exec expo prebuild --clean --platform ios
+open ios/*.xcworkspace
+```
+
+In Xcode select the same signing team for the phone, `T3Watch` and `T3WatchComplication`. Alternatively set `T3CODE_IOS_TEAM_ID` to the ten-character team identifier before prebuilding. The watch bundle identifiers derive from the phone's with the suffixes `.watchkitapp` and `.watchkitapp.complication`. Start Metro for the development client, build the phone scheme for the paired iPhone, then [link a thread](../../docs/user/apple-watch.md). Availability of signing and provisioning depends on the selected Apple account.
+
+For an unsigned watch build, prebuild with `--no-install` and run this from the same folder.
+
+```sh
+xcodebuild -project ios/*.xcodeproj -target T3Watch -sdk watchsimulator \
+  -configuration Debug CODE_SIGNING_ALLOWED=NO build
+```
+
+An unsigned build checks compilation and embedded targets. Test on a paired watch before distributing. Verify dictation and a deliberate send, the selected machine and thread, a response read aloud, rejecting stale approvals after a relink, and a microphone prompt on the phone when the watch requests a live call.

@@ -12,6 +12,13 @@ process.env.EXPO_NO_TYPESCRIPT_SETUP = "1";
 
 const APP_VARIANT = resolveAppVariant(repoEnv.APP_VARIANT);
 const isIosPersonalTeamBuild = repoEnv.T3CODE_IOS_PERSONAL_TEAM === "1";
+const includeAppleWatch = repoEnv.T3CODE_APPLE_WATCH === "1";
+const appleTeamId = includeAppleWatch
+  ? repoEnv.T3CODE_IOS_TEAM_ID?.trim() || (isIosPersonalTeamBuild ? undefined : "ARK85ZXQ4Z")
+  : "ARK85ZXQ4Z";
+if (appleTeamId && !/^[A-Z0-9]{10}$/.test(appleTeamId)) {
+  throw new Error("T3CODE_IOS_TEAM_ID must be a 10-character Apple team identifier.");
+}
 const runtimeVersionPolicy =
   process.env.MOBILE_VERSION_POLICY ??
   (APP_VARIANT === "development" ? "appVersion" : "fingerprint");
@@ -263,7 +270,7 @@ const config: ExpoConfig = {
     requireFullScreen: process.env.T3_SHOWCASE_CAPTURE_BUILD === "1",
     bundleIdentifier: iosBundleIdentifier,
     // Avoid Personal Team fallback: it cannot sign App Groups, Apple sign-in or push entitlements.
-    appleTeamId: "ARK85ZXQ4Z",
+    ...(appleTeamId ? { appleTeamId } : {}),
     associatedDomains: [
       `applinks:${variant.relyingParty}`,
       `webcredentials:${variant.relyingParty}`,
@@ -273,6 +280,7 @@ const config: ExpoConfig = {
       "keychain-access-groups": [`$(AppIdentifierPrefix)${iosBundleIdentifier}`],
     },
     infoPlist: {
+      ...(includeAppleWatch ? { T3AppleWatchEnabled: true } : {}),
       UISupportedInterfaceOrientations: [
         "UIInterfaceOrientationPortrait",
         "UIInterfaceOrientationLandscapeLeft",
@@ -482,6 +490,7 @@ const config: ExpoConfig = {
         },
       },
     ],
+    ...(includeAppleWatch ? ["./plugins/withAppleWatch.cjs"] : []),
     "./plugins/withIosCocoaPodsUuidCache.cjs",
     // Compile out the unused pedometer to avoid an iOS motion purpose string.
     ["expo-sensors", { motionPermission: false }],

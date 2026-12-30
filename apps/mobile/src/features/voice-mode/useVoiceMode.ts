@@ -52,11 +52,15 @@ export function useFocusedVoiceStrip(target: VoiceSessionTarget | null) {
   );
 }
 
-export function offerVoiceCall(target: VoiceSessionTarget, m: MessageResolver) {
+export function offerVoiceCall(
+  target: VoiceSessionTarget,
+  m: MessageResolver,
+  stillAllowed?: () => boolean,
+) {
   const previous = voiceMode.getState();
   if (previous.phase !== "idle") return;
   const start = (background: boolean) => {
-    if (voiceMode.getState() !== previous) return;
+    if (voiceMode.getState() !== previous || stillAllowed?.() === false) return;
     const { session } = appAtomRegistry.get(voiceInputAtom);
     if (voiceInputBlocksSubmission(session.getSnapshot().state)) return;
     startMobileVoice(target, background);

@@ -18,3 +18,11 @@ export {
   makeVoiceSessionValidator,
   type VoiceSessionRuntime,
 } from "./session.ts";
+export {
+  createWatchBridge,
+  watchAnswer,
+  watchApproval,
+  type WatchThread,
+  type WatchMutation,
+  type WatchSnapshot,
+} from "./watchCompanion.ts";

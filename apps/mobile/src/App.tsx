@@ -110,6 +110,7 @@ import { installUiRuntimeMemoryWarningGc } from "./lib/useUiRuntimeMemoryWarning
 import { SubscriptionUsageCoordinator } from "./widgets/SubscriptionUsageCoordinator";
 import { ConnectDeviceApprovalCoordinator } from "./features/connection/ConnectDeviceApprovalCoordinator";
 import { installSubscriptionUsageRefresh } from "./widgets/useSubscriptionUsage";
+import { installAppleWatch } from "./features/apple-watch/companion";
 import { GlobalVoiceCall } from "./features/voice-mode/GlobalVoiceCall";
 import { GlobalVoiceInputControl } from "./features/voice-input/GlobalVoiceInputControl";
 import {
@@ -296,6 +297,7 @@ const appServiceDisposers = [
   startIncomingShareInbox(),
   installAgentNotificationNavigation(linkToAppPath),
   installAppShortcuts(linkToAppPath),
+  installAppleWatch(),
   installAppUpdateChecks(),
   installStoreUpdateChecks(),
   installShowcaseCapture(rootPathnameFromState),

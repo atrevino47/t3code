@@ -160,6 +160,7 @@ import {
   threadUnavailableReason,
   type ThreadUnavailableReason,
 } from "./thread-route-hydration";
+import { appleWatchEnabled, manageAppleWatch, watchLinkAtom } from "../apple-watch/companion";
 import { ThreadHeader } from "./ThreadHeader";
 import { resumeThread } from "@t3tools/client-runtime/state/resume-thread";
 import {
@@ -1592,7 +1593,20 @@ function ThreadRouteContent(
   const hasSubagents = useThreadHasSubagents(
     props.inspectorPresentation ? null : selectedThreadDetailRef,
   );
+  const watchLink = useAtomValue(watchLinkAtom);
   const activityItems: AppBarMenuItem[] = [];
+  if (appleWatchEnabled && selectedThread) {
+    const ref = scopeThreadRef(selectedThread.environmentId, selectedThread.id);
+    activityItems.push({
+      id: "thread-apple-watch",
+      title: gt`Apple Watch`,
+      icon: "applewatch",
+      selected:
+        watchLink?.ref.environmentId === ref.environmentId &&
+        watchLink.ref.threadId === ref.threadId,
+      onPress: () => void manageAppleWatch(ref),
+    });
+  }
   if (hasSubagents && !props.inspectorPresentation) {
     activityItems.push({
       id: "thread-agents",

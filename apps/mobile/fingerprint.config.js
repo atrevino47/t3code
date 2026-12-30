@@ -16,6 +16,9 @@ module.exports = {
   nativeModuleSourceType: "files",
   extraSources: [
     { type: "contents", id: "appMajorVersion", contents: majorVersion },
+    ...(process.env.T3CODE_APPLE_WATCH === "1"
+      ? [{ type: "dir", filePath: "apple-watch", reasons: ["appleWatch"] }]
+      : []),
     // Expo skips symlinks when hashing local modules.
     {
       type: "file",
